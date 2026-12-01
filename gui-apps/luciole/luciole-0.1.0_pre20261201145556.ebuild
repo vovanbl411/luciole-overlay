@@ -6,7 +6,7 @@ EAPI=8
 PYTHON_COMPAT=( python3_{11..15} )
 inherit meson python-any-r1 xdg
 
-MY_COMMIT="cc76760679cf6a683dcf81d26e5f2a95165c7430"
+MY_COMMIT="3a954869b7dd6d64c0fe82535b7f15b8cc13fd5e"
 
 DESCRIPTION="Native Wayland file manager using the Noctalia UI library"
 HOMEPAGE="https://github.com/noctalia-dev/luciole"
@@ -16,7 +16,7 @@ S="${WORKDIR}/${PN}-${MY_COMMIT}"
 LICENSE="MIT HPND"
 SLOT="0"
 KEYWORDS="~amd64"
-IUSE="test"
+IUSE="+bubblewrap test"
 RESTRICT="!test? ( test )"
 
 COMMON_DEPEND="
@@ -52,6 +52,7 @@ RDEPEND="
 		media-libs/mesa[opengl,wayland]
 		x11-drivers/nvidia-drivers[wayland(-)]
 	)
+	bubblewrap? ( sys-apps/bubblewrap )
 "
 DEPEND="
 	${COMMON_DEPEND}
