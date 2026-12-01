@@ -16,7 +16,7 @@ S="${WORKDIR}/${PN}-${MY_COMMIT}"
 LICENSE="MIT HPND"
 SLOT="0"
 KEYWORDS="~amd64"
-IUSE="test"
+IUSE="+bubblewrap test"
 RESTRICT="!test? ( test )"
 
 COMMON_DEPEND="
@@ -52,6 +52,7 @@ RDEPEND="
 		media-libs/mesa[opengl,wayland]
 		x11-drivers/nvidia-drivers[wayland(-)]
 	)
+	bubblewrap? ( sys-apps/bubblewrap )
 "
 DEPEND="
 	${COMMON_DEPEND}
