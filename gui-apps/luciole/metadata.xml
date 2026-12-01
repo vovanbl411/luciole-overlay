@@ -2,6 +2,9 @@
 <!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
 <pkgmetadata>
 	<!-- maintainer-needed -->
+	<use>
+		<flag name="bubblewrap">Pull in <pkg>sys-apps/bubblewrap</pkg> for sandboxed execution of installed XDG thumbnailers.</flag>
+	</use>
 	<upstream>
 		<remote-id type="github">noctalia-dev/luciole</remote-id>
 	</upstream>
