@@ -150,6 +150,7 @@ Luciole, одному из тестов нужен Glycin для чтения IC
 | Монтирование устройств и разблокировка LUKS | `gnome-base/gvfs[udisks]` и работающая служба UDisks2 |
 | Эскизы и метаданные медиафайлов | `media-video/ffmpeg`, для ленты кадров видео — `media-video/ffmpegthumbnailer[png]` |
 | Изолированный запуск сторонних XDG thumbnailers | USE-флаг `bubblewrap` (включён по умолчанию) добавляет `sys-apps/bubblewrap`; нужна работающая изоляция namespaces. При отключении флага Luciole всё равно может использовать уже установленный `bwrap`. |
+| Подсветка синтаксиса в текстовом предпросмотре | USE-флаг `bat` (включён по умолчанию) добавляет `sys-apps/bat`. При отключении флага Luciole всё равно может использовать уже установленный `bat`. |
 | Эскизы и метаданные PDF | `app-text/poppler[utils]` |
 | Зашифрованные архивы 7z | `app-arch/7zip` |
 | Изображения WebP, AVIF/HEIF и JPEG XL | Соответственно `gui-libs/gdk-pixbuf-loader-webp`, `media-libs/libheif[gdk-pixbuf]` и `media-libs/libjxl[gdk-pixbuf]` |

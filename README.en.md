@@ -146,6 +146,7 @@ test in that suite that needs Glycin to read PNG-compressed ICO files.
 | Device mounting and LUKS unlocking | `gnome-base/gvfs[udisks]` and a working UDisks2 service |
 | Media previews and metadata | `media-video/ffmpeg` and, for video filmstrips, `media-video/ffmpegthumbnailer[png]` |
 | Sandboxed execution of installed XDG thumbnailers | The `bubblewrap` USE flag (enabled by default) pulls in `sys-apps/bubblewrap`; working namespace isolation is required. Disabling the flag does not prevent Luciole from using an already installed `bwrap`. |
+| Syntax highlighting in text previews | The `bat` USE flag (enabled by default) pulls in `sys-apps/bat`. Disabling the flag does not prevent Luciole from using an already installed `bat`. |
 | PDF previews and metadata | `app-text/poppler[utils]` |
 | Encrypted 7z archives | `app-arch/7zip` |
 | WebP, AVIF/HEIF and JPEG XL images | `gui-libs/gdk-pixbuf-loader-webp`, `media-libs/libheif[gdk-pixbuf]` and `media-libs/libjxl[gdk-pixbuf]`, respectively |
