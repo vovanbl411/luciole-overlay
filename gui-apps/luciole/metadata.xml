@@ -3,6 +3,7 @@
 <pkgmetadata>
 	<!-- maintainer-needed -->
 	<use>
+		<flag name="bat">Pull in <pkg>sys-apps/bat</pkg> for syntax highlighting in text file previews.</flag>
 		<flag name="bubblewrap">Pull in <pkg>sys-apps/bubblewrap</pkg> for sandboxed execution of installed XDG thumbnailers.</flag>
 	</use>
 	<upstream>

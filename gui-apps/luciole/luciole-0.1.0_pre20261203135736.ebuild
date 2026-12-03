@@ -16,7 +16,7 @@ S="${WORKDIR}/${PN}-${MY_COMMIT}"
 LICENSE="MIT HPND"
 SLOT="0"
 KEYWORDS="~amd64"
-IUSE="+bubblewrap test"
+IUSE="+bat +bubblewrap test"
 RESTRICT="!test? ( test )"
 
 COMMON_DEPEND="
@@ -52,6 +52,7 @@ RDEPEND="
 		media-libs/mesa[opengl,wayland]
 		x11-drivers/nvidia-drivers[wayland(-)]
 	)
+	bat? ( sys-apps/bat )
 	bubblewrap? ( sys-apps/bubblewrap )
 "
 DEPEND="
@@ -76,6 +77,7 @@ BDEPEND="
 		dev-util/glib-utils
 		>=media-video/ffmpeg-6.1[libaom,webp,x264]
 		media-video/ffmpegthumbnailer[png]
+		bat? ( sys-apps/bat )
 		sys-apps/dbus
 	)
 "
