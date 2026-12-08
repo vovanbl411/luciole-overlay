@@ -1,9 +1,9 @@
-"""Discover and stage a Luciole snapshot for local review."""
+"""Discover and stage a stable Luciole release for local review."""
 
 import argparse
 import base64
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from http.client import HTTPException
 import json
 import os
@@ -21,15 +21,12 @@ PACKAGE = Path("gui-apps/luciole")
 UPSTREAM = "https://github.com/noctalia-dev/luciole"
 API = "https://api.github.com/repos/noctalia-dev/luciole"
 OVERLAY = "vovanbl411/luciole-overlay"
-AUTOMATION_REF = re.compile(r"automation/luciole-[0-9a-f]{12}")
 HTTP_TIMEOUT = 20
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
-SNAPSHOT = re.compile(rf"luciole-({VERSION})_pre([0-9]{{14}})\.ebuild")
-COMMIT_DATE = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
-)
+RELEASE_TAG = re.compile(rf"v({VERSION})")
+EBUILD_NAME = re.compile(rf"luciole-({VERSION})(?:_pre([0-9]{{14}}))?\.ebuild")
+AUTOMATION_REF = re.compile(r"automation/luciole-(?:release-)?[0-9a-f]{12}")
 PIN = re.compile(rb'^MY_COMMIT="([0-9a-f]{40})"$', re.MULTILINE)
 ASSIGNMENT = re.compile(rb"(?<![\w{$])MY_COMMIT(?:\[[^\]]*\])?[ \t]*\+?=")
 PACKAGING_FILES = {
@@ -49,42 +46,51 @@ class PreparationError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class Snapshot:
+class AcceptedEbuild:
     filename: str
-    order: tuple[int, ...]
+    version: str
+    order: tuple[tuple[int, ...], bool, str]
     sha: str
     content: bytes
 
 
 @dataclass(frozen=True)
 class Discovery:
-    current: Snapshot
-    previous: Snapshot | None
+    current: AcceptedEbuild
+    previous: AcceptedEbuild | None
     sha: str
     version: str
     filename: str
-    committed_at: datetime
     changes: dict[str, str]
 
 
-def read_snapshots(package: Path) -> list[Snapshot]:
+def version_order(version: str, stamp: str | None = None) -> tuple[tuple[int, ...], bool, str]:
+    # Portage orders canonical decimal components numerically, and _pre before
+    # the unsuffixed version. The pinned validator also runs Portage's vercmp.
+    return tuple(map(int, version.split("."))), stamp is None, stamp or ""
+
+
+def read_accepted_ebuilds(package: Path) -> list[AcceptedEbuild]:
     if package.is_symlink() or package.parent.is_symlink() or not package.is_dir():
         raise PreparationError(f"Expected a regular package directory at {package}.")
     paths = sorted(package.glob("*.ebuild"))
     if not 1 <= len(paths) <= 2:
-        raise PreparationError("Expected one or two accepted Luciole snapshot ebuilds.")
+        raise PreparationError("Expected one or two accepted Luciole ebuilds.")
 
-    snapshots = []
+    accepted = []
     for path in paths:
-        match = SNAPSHOT.fullmatch(path.name)
+        match = EBUILD_NAME.fullmatch(path.name)
         if not match or path.is_symlink() or not path.is_file():
-            raise PreparationError(f"Unexpected Luciole snapshot ebuild {path.name!r}.")
+            raise PreparationError(f"Unexpected Luciole ebuild {path.name!r}.")
         version, stamp = match.groups()
-        try:
-            datetime.strptime(stamp, "%Y%m%d%H%M%S")
-            order = (*map(int, version.split(".")), int(stamp))
-        except ValueError as error:
-            raise PreparationError(f"Invalid Luciole snapshot version in {path.name!r}.") from error
+        if stamp is not None:
+            try:
+                datetime.strptime(stamp, "%Y%m%d%H%M%S")
+            except ValueError as error:
+                raise PreparationError(f"Invalid Luciole snapshot version in {path.name!r}.") from error
+            package_version = f"{version}_pre{stamp}"
+        else:
+            package_version = version
         content = path.read_bytes()
         pins = list(PIN.finditer(content))
         assignments = sum(
@@ -93,11 +99,13 @@ def read_snapshots(package: Path) -> list[Snapshot]:
         )
         if len(pins) != 1 or assignments != 1 or b"\0" in content:
             raise PreparationError(f"Expected exactly one controlled MY_COMMIT assignment in {path.name!r}.")
-        snapshots.append(Snapshot(path.name, order, pins[0][1].decode("ascii"), content))
+        accepted.append(AcceptedEbuild(
+            path.name, package_version, version_order(version, stamp), pins[0][1].decode("ascii"), content,
+        ))
 
-    if len({snapshot.sha for snapshot in snapshots}) != len(snapshots):
-        raise PreparationError("Accepted Luciole snapshots have a duplicate SHA.")
-    return sorted(snapshots, key=lambda snapshot: snapshot.order)
+    if len({ebuild.sha for ebuild in accepted}) != len(accepted):
+        raise PreparationError("Accepted Luciole ebuilds have a duplicate SHA.")
+    return sorted(accepted, key=lambda ebuild: ebuild.order)
 
 
 def github_request(path: str, *, repository_api: str = API, payload: dict | None = None):
@@ -115,9 +123,16 @@ def github_request(path: str, *, repository_api: str = API, payload: dict | None
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
+
+    def unique_object(items):
+        data = dict(items)
+        if len(data) != len(items):
+            raise ValueError("Duplicate JSON member.")
+        return data
+
     try:
         with urlopen(request, timeout=HTTP_TIMEOUT) as response:
-            return json.load(response)
+            return json.load(response, object_pairs_hook=unique_object)
     except HTTPError as error:
         error.close()
         raise PreparationError(f"GitHub API {path} failed with HTTP {error.code}.") from error
@@ -138,7 +153,7 @@ def overlay_request(path: str, *, payload: dict | None = None):
     return github_request(path, repository_api=f"https://api.github.com/repos/{OVERLAY}", payload=payload)
 
 
-def open_snapshot_pr() -> int | None:
+def open_automation_pr() -> int | None:
     for page in range(1, 101):
         pulls = overlay_request(f"pulls?state=open&base=main&per_page=100&page={page}")
         if not isinstance(pulls, list) or len(pulls) > 100:
@@ -215,16 +230,6 @@ def commit_metadata(sha: str) -> dict:
     return data
 
 
-def committer_time(commit: dict) -> datetime:
-    date = field(commit, "committer", "date")
-    try:
-        if isinstance(date, str) and COMMIT_DATE.fullmatch(date):
-            return datetime.fromisoformat(date.replace("Z", "+00:00")).astimezone(timezone.utc)
-    except (ValueError, OverflowError):
-        pass
-    raise PreparationError(f"Invalid committer timestamp for {commit['sha']}.")
-
-
 def packaging_entries(tree_sha: str) -> dict[str, tuple[str, str, str]]:
     data = github_json(f"git/trees/{tree_sha}?recursive=1")
     entries = data.get("tree")
@@ -264,41 +269,67 @@ def packaging_changes(base_tree: str, head_tree: str) -> dict[str, str]:
     return changes
 
 
-def discover(package: Path) -> Snapshot | Discovery:
-    snapshots = read_snapshots(package)
-    current = snapshots[-1]
-    ref = github_json("git/ref/heads/main")
-    sha = field(ref, "object", "sha")
-    if ref.get("ref") != "refs/heads/main" or field(ref, "object", "type") != "commit" or not is_sha(sha):
-        raise PreparationError("Upstream main did not resolve to a full commit SHA.")
-    if sha == current.sha:
-        return current
+def resolve_release_tag(tag: str) -> str:
+    ref_name = f"refs/tags/{tag}"
+    ref = github_json(f"git/ref/tags/{tag}")
+    if ref.get("ref") != ref_name:
+        raise PreparationError(f"Unexpected tag ref for {tag}.")
+    target = ref.get("object")
+    seen = set()
+    for _ in range(16):
+        sha, kind = field(target, "sha"), field(target, "type")
+        if not is_sha(sha) or sha in seen or kind not in ("commit", "tag"):
+            break
+        if kind == "commit":
+            return sha
+        seen.add(sha)
+        annotated = github_json(f"git/tags/{sha}")
+        if annotated.get("sha") != sha:
+            break
+        target = annotated.get("object")
+    raise PreparationError(f"Release tag {tag} did not resolve to a full commit SHA.")
 
-    previous = snapshots[0] if len(snapshots) == 2 else None
-    if previous and sha == previous.sha:
-        raise PreparationError(f"Expected forward history, but upstream main points to the previous snapshot {sha}.")
-    require_forward_history(current.sha, sha)
-    version = read_version(sha)
-    commit = commit_metadata(sha)
-    committed_at = committer_time(commit)
-    stamp = f"{committed_at.year:04d}{committed_at:%m%d%H%M%S}"
-    filename = f"luciole-{version}_pre{stamp}.ebuild"
+
+def discover(package: Path) -> AcceptedEbuild | Discovery:
+    accepted = read_accepted_ebuilds(package)
+    current = accepted[-1]
+    release = github_json("releases/latest")
+    if type(release.get("draft")) is not bool or type(release.get("prerelease")) is not bool:
+        raise PreparationError("Invalid status in latest release metadata.")
+    if release["draft"] or release["prerelease"]:
+        raise PreparationError("Expected a published stable release from releases/latest.")
+    tag = release.get("tag_name")
+    match = RELEASE_TAG.fullmatch(tag) if isinstance(tag, str) else None
+    if not match:
+        raise PreparationError("Latest release tag must use canonical vX.Y.Z.")
+    version = match[1]
+    filename = f"luciole-{version}.ebuild"
     if len(filename) > 255:
-        raise PreparationError("Upstream VERSION is too long for a snapshot filename.")
-    if any(filename == snapshot.filename for snapshot in snapshots):
-        raise PreparationError(f"Candidate filename collision at {filename!r}.")
-    order = (*map(int, version.split(".")), int(stamp))
-    if order <= current.order:
-        raise PreparationError("Candidate version must be newer than the current snapshot.")
+        raise PreparationError("Latest release tag is too long for an ebuild filename.")
 
+    sha = resolve_release_tag(tag)
+    if read_version(sha) != version:
+        raise PreparationError(f"VERSION at {sha} does not match release tag {tag}.")
+    if version == current.version:
+        if sha != current.sha:
+            raise PreparationError(f"Accepted release {tag} points to a different SHA.")
+        return current
+    if version_order(version) <= current.order:
+        raise PreparationError("Candidate release version must be newer than the current ebuild.")
+    if any(sha == ebuild.sha for ebuild in accepted):
+        raise PreparationError(f"Release {tag} shares an accepted SHA; a duplicate source pin is unsupported.")
+
+    require_forward_history(current.sha, sha)
+    commit = commit_metadata(sha)
     base_tree = commit_metadata(current.sha)["tree"]["sha"]
     changes = packaging_changes(base_tree, commit["tree"]["sha"])
-    return Discovery(current, previous, sha, version, filename, committed_at, changes)
+    previous = accepted[0] if len(accepted) == 2 else None
+    return Discovery(current, previous, sha, version, filename, changes)
 
 
 def stage(package: Path, parent: Path, plan: Discovery) -> Path:
     accepted = [plan.previous, plan.current] if plan.previous else [plan.current]
-    if read_snapshots(package) != accepted:
+    if read_accepted_ebuilds(package) != accepted:
         raise PreparationError("Accepted ebuilds changed during discovery.")
 
     staging_root = Path(mkdtemp(prefix="luciole-candidate-", dir=parent))
@@ -306,10 +337,9 @@ def stage(package: Path, parent: Path, plan: Discovery) -> Path:
         (staging_root / "INCOMPLETE.txt").write_text(INCOMPLETE + "\n", encoding="utf-8")
         receipt = {
             "candidate": {
-                "version": plan.filename.removeprefix("luciole-").removesuffix(".ebuild"),
+                "version": plan.version,
                 "sha": plan.sha,
             },
-            "committed_at": plan.committed_at.isoformat(),
             "packaging_changes": plan.changes,
         }
         (staging_root / "candidate.json").write_text(
@@ -322,7 +352,7 @@ def stage(package: Path, parent: Path, plan: Discovery) -> Path:
             return []
 
         shutil.copytree(package, staged_package, symlinks=True, ignore=ignore)
-        if read_snapshots(staged_package) != [plan.current]:
+        if read_accepted_ebuilds(staged_package) != [plan.current]:
             raise PreparationError("Accepted ebuilds changed during staging.")
 
         content = PIN.sub(b'MY_COMMIT="' + plan.sha.encode("ascii") + b'"', plan.current.content)
@@ -339,10 +369,9 @@ def stage(package: Path, parent: Path, plan: Discovery) -> Path:
 def print_plan(plan: Discovery) -> None:
     commit_range = f"{plan.current.sha}...{plan.sha}"
     print(f"Add {plan.filename} ({plan.sha})")
-    print(f"Upstream VERSION {plan.version}")
-    print(f"UTC committer timestamp {plan.committed_at.isoformat()}")
+    print(f"Upstream release v{plan.version}")
     print(f"Keep {plan.current.filename} ({plan.current.sha})")
-    print(f"Drop {plan.previous.filename}" if plan.previous else "Drop no snapshots")
+    print(f"Drop {plan.previous.filename}" if plan.previous else "Drop no ebuilds")
     print(f"Compare {UPSTREAM}/compare/{commit_range}")
     print("Upstream packaging files")
     for path, change in plan.changes.items():
@@ -357,7 +386,7 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
         "--stage-dir", type=Path, metavar="PARENT",
         help="Create a candidate under this existing external directory.",
     )
-    parser.add_argument("--github-output", type=Path, help="Check open snapshot PRs and append Actions outputs.")
+    parser.add_argument("--github-output", type=Path, help="Check open automation PRs and append Actions outputs.")
     options = parser.parse_args(argv)
     try:
         root = root.resolve()
@@ -375,24 +404,24 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
         result = {"status": "up_to_date", "has_candidate": "false", "candidate_sha": "",
                   "candidate_version": "", "stage_dir": "", "open_pr": ""}
         if output is not None:
-            number = open_snapshot_pr()
+            number = open_automation_pr()
             if number:
-                print(f"Automated Luciole snapshot PR #{number} is already open.")
+                print(f"Automated Luciole update PR #{number} is already open.")
                 result["open_pr"] = str(number)
                 if not options.dry_run:
                     result["status"] = "open_pr"
                     append_outputs(output, result)
                     return 0
             else:
-                print("No open automated Luciole snapshot PR.")
+                print("No open automated Luciole update PR.")
         plan = discover(package)
-        if isinstance(plan, Snapshot):
-            print(f"Luciole is up to date with upstream main ({plan.sha}): {plan.filename}")
+        if isinstance(plan, AcceptedEbuild):
+            print(f"Luciole is up to date with upstream release v{plan.version} ({plan.sha}): {plan.filename}")
         else:
             result.update(
                 status="dry_run" if options.dry_run else "staged", has_candidate="true",
                 candidate_sha=plan.sha,
-                candidate_version=plan.filename.removeprefix("luciole-").removesuffix(".ebuild"),
+                candidate_version=plan.version,
             )
             print_plan(plan)
             if options.dry_run:

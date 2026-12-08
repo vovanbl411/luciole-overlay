@@ -1,10 +1,10 @@
-"""Validate a prepared snapshot and verify its restricted publication handoff."""
+"""Validate a prepared release and verify its restricted publication handoff."""
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -41,6 +41,8 @@ printf '[luciole-overlay]\nlocation = /overlay\nmasters = gentoo\nauto-sync = no
 exec python3 -B /gentoo_validate.py "$@"
 """
 MAX_FILE_SIZE = 1024 * 1024
+SCHEMA_VERSION = 2
+DISCOVERY_FIELDS = {"candidate", "packaging_changes"}
 
 
 def read_file(path: Path) -> bytes:
@@ -85,33 +87,22 @@ def write_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def snapshot_info(snapshot: prepare.Snapshot) -> dict:
-    return {"version": snapshot.filename.removeprefix("luciole-").removesuffix(".ebuild"), "sha": snapshot.sha}
-
-
 def candidate_name(data: object) -> str:
     if not isinstance(data, dict) or data.keys() != {"version", "sha"}:
         raise gentoo.ValidationError("Invalid candidate identity.")
     version, sha = data["version"], data["sha"]
-    filename = f"luciole-{version}.ebuild"
-    if not isinstance(version, str) or not prepare.SNAPSHOT.fullmatch(filename) or not prepare.is_sha(sha):
+    if not isinstance(version, str) or not re.fullmatch(prepare.VERSION, version) or not prepare.is_sha(sha):
         raise gentoo.ValidationError("Invalid candidate version or SHA.")
+    filename = f"luciole-{version}.ebuild"
+    if len(filename) > 255:
+        raise gentoo.ValidationError("Candidate ebuild filename is too long.")
     return filename
 
 
 def validate_receipt(receipt: dict) -> str:
-    if receipt.keys() != {"candidate", "committed_at", "packaging_changes"}:
+    if receipt.keys() != DISCOVERY_FIELDS:
         raise gentoo.ValidationError("Unexpected discovery metadata fields.")
     filename = candidate_name(receipt["candidate"])
-    timestamp = receipt["committed_at"]
-    if not isinstance(timestamp, str):
-        raise gentoo.ValidationError("Invalid candidate committer timestamp.")
-    date = datetime.fromisoformat(timestamp)
-    if (
-        date.tzinfo != timezone.utc or date.microsecond or date.isoformat() != timestamp
-        or not filename.endswith(f"_pre{date.year:04d}{date:%m%d%H%M%S}.ebuild")
-    ):
-        raise gentoo.ValidationError("Candidate committer timestamp does not match its version.")
     changes = receipt["packaging_changes"]
     if not isinstance(changes, dict) or not prepare.PACKAGING_FILES.issubset(changes):
         raise gentoo.ValidationError("Missing packaging-file change summary.")
@@ -130,12 +121,12 @@ def git_output(root: Path, *args: str) -> bytes:
     return subprocess.check_output(["git", *args], cwd=root)
 
 
-def accepted_base(root: Path) -> tuple[str, list[prepare.Snapshot], dict[Path, bytes]]:
+def accepted_base(root: Path) -> tuple[str, list[prepare.AcceptedEbuild], dict[Path, bytes]]:
     commit = git_output(root, "rev-parse", "HEAD").decode("ascii").strip()
     if not prepare.is_sha(commit):
         raise gentoo.ValidationError("Expected the full base overlay Git SHA.")
-    snapshots = prepare.read_snapshots(root / PACKAGE)
-    paths = {PACKAGE / snapshot.filename for snapshot in snapshots} | {MANIFEST, PACKAGE_METADATA}
+    accepted = prepare.read_accepted_ebuilds(root / PACKAGE)
+    paths = {PACKAGE / ebuild.filename for ebuild in accepted} | {MANIFEST, PACKAGE_METADATA}
     check_inventory(root / PACKAGE, {path.relative_to(PACKAGE) for path in paths})
     listed = git_output(root, "ls-tree", "-rz", "--name-only", commit, "--", str(PACKAGE))
     if set(listed.decode().rstrip("\0").split("\0")) != {path.as_posix() for path in paths}:
@@ -143,25 +134,28 @@ def accepted_base(root: Path) -> tuple[str, list[prepare.Snapshot], dict[Path, b
     data = {path: git_output(root, "show", f"{commit}:{path.as_posix()}") for path in (*paths, *REPO_FILES)}
     if any(read_file(root / path) != content for path, content in data.items()):
         raise gentoo.ValidationError("Accepted package or repository metadata differs from the base overlay commit.")
-    if any(snapshot.content != data[PACKAGE / snapshot.filename] for snapshot in snapshots):
+    if any(ebuild.content != data[PACKAGE / ebuild.filename] for ebuild in accepted):
         raise gentoo.ValidationError("Accepted ebuilds changed while reading the base overlay.")
-    return commit, snapshots, data
+    return commit, accepted, data
 
 
-def expected_ebuilds(snapshots: list[prepare.Snapshot], receipt: dict) -> dict[Path, bytes]:
+def expected_ebuilds(accepted: list[prepare.AcceptedEbuild], receipt: dict) -> dict[Path, bytes]:
     filename = validate_receipt(receipt)
-    candidate_sha = receipt["candidate"]["sha"]
-    if any(filename == snapshot.filename or candidate_sha == snapshot.sha for snapshot in snapshots):
-        raise gentoo.ValidationError("Candidate overlaps an accepted snapshot.")
-    retained = snapshots[-1]
+    identity = receipt["candidate"]
+    candidate_sha = identity["sha"]
+    if any(filename == ebuild.filename or candidate_sha == ebuild.sha for ebuild in accepted):
+        raise gentoo.ValidationError("Candidate overlaps an accepted ebuild.")
+    retained = accepted[-1]
+    if prepare.version_order(identity["version"]) <= retained.order:
+        raise gentoo.ValidationError("Candidate release version must be newer than the retained ebuild.")
     candidate = prepare.PIN.sub(b'MY_COMMIT="' + candidate_sha.encode("ascii") + b'"', retained.content)
     return {PACKAGE / retained.filename: retained.content, PACKAGE / filename: candidate}
 
 
-def verify_manifest(base: dict[Path, bytes], snapshots: list[prepare.Snapshot],
+def verify_manifest(base: dict[Path, bytes], accepted: list[prepare.AcceptedEbuild],
                     receipt: dict, content: bytes) -> None:
-    retained = snapshots[-1]
-    aliases = {gentoo.distfile_alias(snapshot.content, snapshot.sha) for snapshot in snapshots}
+    retained = accepted[-1]
+    aliases = {gentoo.distfile_alias(ebuild.content, ebuild.sha) for ebuild in accepted}
     before = gentoo.parse_manifest(base[MANIFEST], aliases)
     retained_alias = gentoo.distfile_alias(retained.content, retained.sha)
     candidate_alias = gentoo.distfile_alias(retained.content, receipt["candidate"]["sha"])
@@ -169,14 +163,15 @@ def verify_manifest(base: dict[Path, bytes], snapshots: list[prepare.Snapshot],
     gentoo.preserve_distfile(before, after, retained_alias)
 
 
-def handoff_metadata(commit: str, snapshots: list[prepare.Snapshot],
+def handoff_metadata(commit: str, accepted: list[prepare.AcceptedEbuild],
                      receipt: dict, transferred: dict[Path, bytes]) -> dict:
-    previous = snapshot_info(snapshots[-1])
+    retained = accepted[-1]
+    previous = {"version": retained.version, "sha": retained.sha}
     candidate = receipt["candidate"]
-    dropped = snapshots[0] if len(snapshots) == 2 else None
+    dropped = accepted[0] if len(accepted) == 2 else None
     return {
         **receipt,
-        "schema_version": 1,
+        "schema_version": SCHEMA_VERSION,
         "base_commit": commit,
         "previous": previous,
         "compare_url": f"{prepare.UPSTREAM}/compare/{previous['sha']}...{candidate['sha']}",
@@ -190,29 +185,29 @@ def handoff_metadata(commit: str, snapshots: list[prepare.Snapshot],
     }
 
 
-def verify_handoff(artifact: Path, commit: str, snapshots: list[prepare.Snapshot], base: dict[Path, bytes]) -> dict:
+def verify_handoff(artifact: Path, commit: str, accepted: list[prepare.AcceptedEbuild], base: dict[Path, bytes]) -> dict:
     if artifact.is_symlink() or not artifact.is_dir():
         raise gentoo.ValidationError("Expected a regular handoff directory.")
     metadata = read_json(artifact / "handoff.json")
-    if type(metadata.get("schema_version")) is not int or metadata["schema_version"] != 1:
+    if type(metadata.get("schema_version")) is not int or metadata["schema_version"] != SCHEMA_VERSION:
         raise gentoo.ValidationError("Unsupported handoff schema.")
-    if not {"candidate", "committed_at", "packaging_changes"}.issubset(metadata):
+    if not DISCOVERY_FIELDS.issubset(metadata):
         raise gentoo.ValidationError("Handoff is missing discovery metadata.")
-    receipt = {key: metadata[key] for key in ("candidate", "committed_at", "packaging_changes")}
-    ebuilds = expected_ebuilds(snapshots, receipt)
+    receipt = {key: metadata[key] for key in DISCOVERY_FIELDS}
+    ebuilds = expected_ebuilds(accepted, receipt)
     paths = {*ebuilds, MANIFEST}
     check_inventory(artifact, {Path("handoff.json"), *(Path("overlay") / path for path in paths)})
     transferred = {path: read_file(artifact / "overlay" / path) for path in paths}
-    if metadata != handoff_metadata(commit, snapshots, receipt, transferred):
+    if metadata != handoff_metadata(commit, accepted, receipt, transferred):
         raise gentoo.ValidationError("Handoff metadata, expected diff or file checksums do not match.")
     if any(transferred[path] != content for path, content in ebuilds.items()):
         raise gentoo.ValidationError("Handoff ebuilds do not match the accepted template and candidate SHA.")
-    verify_manifest(base, snapshots, receipt, transferred[MANIFEST])
+    verify_manifest(base, accepted, receipt, transferred[MANIFEST])
     return metadata
 
 
 def run_container(work: Path, repository: Path, result: Path,
-                  snapshots: list[prepare.Snapshot], receipt: dict) -> None:
+                  accepted: list[prepare.AcceptedEbuild], receipt: dict) -> None:
     config = work / "docker-config"
     config.mkdir()
     docker = ["docker", "--config", str(config)]
@@ -220,16 +215,16 @@ def run_container(work: Path, repository: Path, result: Path,
     print(f"+ {shlex.join(create)}", flush=True)
     volume = subprocess.check_output(create, text=True).strip()
     try:
-        current = snapshot_info(snapshots[-1])
+        retained = accepted[-1]
         candidate = receipt["candidate"]
-        old_sha = snapshots[0].sha if len(snapshots) == 2 else ""
+        old_sha = accepted[0].sha if len(accepted) == 2 else ""
         command = [
             *docker, "run", "--rm", "--platform", "linux/amd64", "--volumes-from", f"{volume}:ro",
             "--mount", f"type=bind,src={repository},dst=/input,readonly",
             "--mount", f"type=bind,src={result},dst=/result",
             "--mount", f"type=bind,src={Path(gentoo.__file__).resolve()},dst=/gentoo_validate.py,readonly",
             STAGE3, "/bin/bash", "-c", CONTAINER_SETUP, "luciole-validation",
-            candidate["version"], current["version"], candidate["sha"], current["sha"], old_sha,
+            candidate["version"], retained.version, candidate["sha"], retained.sha, old_sha,
         ]
         print(f"+ {shlex.join(command)}", flush=True)
         subprocess.run(command, check=True)
@@ -243,15 +238,15 @@ def validate_stage(stage: Path, root: Path) -> Path:
     stage, root = stage.resolve(strict=True), root.resolve(strict=True)
     if stage.is_relative_to(root):
         raise gentoo.ValidationError("Stage must be outside the accepted checkout.")
-    commit, snapshots, base = accepted_base(root)
+    commit, accepted, base = accepted_base(root)
     receipt = read_json(stage / "candidate.json")
-    ebuilds = expected_ebuilds(snapshots, receipt)
+    ebuilds = expected_ebuilds(accepted, receipt)
     inputs = {**ebuilds, MANIFEST: base[MANIFEST], PACKAGE_METADATA: base[PACKAGE_METADATA]}
     marker = Path("INCOMPLETE.txt")
     check_inventory(stage, {*inputs, marker, Path("candidate.json")})
     if any(read_file(stage / path) != content for path, content in inputs.items()):
         raise gentoo.ValidationError("Staged package does not match the expected rotation and base overlay.")
-    aliases = {gentoo.distfile_alias(snapshot.content, snapshot.sha) for snapshot in snapshots}
+    aliases = {gentoo.distfile_alias(ebuild.content, ebuild.sha) for ebuild in accepted}
     gentoo.parse_manifest(base[MANIFEST], aliases)
 
     with TemporaryDirectory(prefix=".validation-", dir=stage) as temporary:
@@ -262,11 +257,11 @@ def validate_stage(stage: Path, root: Path) -> Path:
             target = repository / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        run_container(work, repository, result, snapshots, receipt)
+        run_container(work, repository, result, accepted, receipt)
         check_inventory(result, {Path("Manifest")})
         manifest = read_file(result / "Manifest")
-        verify_manifest(base, snapshots, receipt, manifest)
-        if accepted_base(root) != (commit, snapshots, base):
+        verify_manifest(base, accepted, receipt, manifest)
+        if accepted_base(root) != (commit, accepted, base):
             raise gentoo.ValidationError("Accepted base changed during validation.")
 
         artifact = work / "handoff"
@@ -275,8 +270,8 @@ def validate_stage(stage: Path, root: Path) -> Path:
             target = artifact / "overlay" / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        write_json(artifact / "handoff.json", handoff_metadata(commit, snapshots, receipt, transferred))
-        verify_handoff(artifact, commit, snapshots, base)
+        write_json(artifact / "handoff.json", handoff_metadata(commit, accepted, receipt, transferred))
+        verify_handoff(artifact, commit, accepted, base)
 
         pending_manifest = work / "Manifest"
         pending_manifest.write_bytes(manifest)

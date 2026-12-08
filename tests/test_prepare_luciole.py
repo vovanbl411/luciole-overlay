@@ -18,7 +18,9 @@ CURRENT_TREE = "4" * 40
 HEAD_TREE = "5" * 40
 CURRENT_NAME = "luciole-0.1.0_pre20261124203731.ebuild"
 OLD_NAME = "luciole-0.1.0_pre20261123203731.ebuild"
-CANDIDATE_NAME = "luciole-0.1.0_pre20261125134857.ebuild"
+CANDIDATE_NAME = "luciole-0.1.0.ebuild"
+LATEST = "releases/latest"
+TAG_REF = "git/ref/tags/v0.1.0"
 EBUILD = (
     b'EAPI=8\nMY_COMMIT="' + CURRENT.encode() + b'"\n'
     b'SRC_URI="https://github.com/noctalia-dev/luciole/archive/${MY_COMMIT}.tar.gz"\n'
@@ -65,8 +67,9 @@ class PrepareLucioleTest(unittest.TestCase):
         self.version_path = f"contents/VERSION?ref={HEAD}"
         self.commit_path = f"git/commits/{HEAD}"
         self.responses = {
-            "git/ref/heads/main": {
-                "ref": "refs/heads/main", "object": {"type": "commit", "sha": HEAD},
+            LATEST: {"tag_name": "v0.1.0", "draft": False, "prerelease": False},
+            TAG_REF: {
+                "ref": "refs/tags/v0.1.0", "object": {"type": "commit", "sha": HEAD},
             },
             self.compare_path: {
                 "status": "ahead", "ahead_by": 2, "behind_by": 0,
@@ -75,8 +78,6 @@ class PrepareLucioleTest(unittest.TestCase):
             self.version_path: version_file(),
             self.commit_path: {
                 "sha": HEAD, "tree": {"sha": HEAD_TREE},
-                "committer": {"date": "2026-11-26T00:48:57+11:00"},
-                "author": {"date": "2026-11-22T12:00:00Z"},
             },
             f"git/commits/{CURRENT}": {"sha": CURRENT, "tree": {"sha": CURRENT_TREE}},
             f"git/trees/{CURRENT_TREE}?recursive=1": tree(CURRENT_TREE, {
@@ -119,11 +120,18 @@ class PrepareLucioleTest(unittest.TestCase):
     def add_previous(self):
         (self.package / OLD_NAME).write_bytes(EBUILD.replace(CURRENT.encode(), OLD.encode()))
 
-    def test_discovery_pins_main_once_and_uses_utc_committer_date(self):
+    def set_release(self, version):
+        tag = f"v{version}"
+        self.responses[LATEST]["tag_name"] = tag
+        self.responses[f"git/ref/tags/{tag}"] = {
+            "ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": HEAD},
+        }
+        self.responses[self.version_path] = version_file(version.encode())
+
+    def test_discovers_latest_stable_release_and_pins_lightweight_tag(self):
         plan = self.discover()
         self.assertEqual(plan.filename, CANDIDATE_NAME)
         self.assertEqual(plan.sha, HEAD)
-        self.assertEqual(plan.committed_at.isoformat(), "2026-11-25T13:48:57+00:00")
         self.assertIsNone(plan.previous)
         self.assertEqual(plan.changes["VERSION"], "unchanged")
         self.assertEqual(plan.changes["meson.build"], "modified")
@@ -134,7 +142,9 @@ class PrepareLucioleTest(unittest.TestCase):
         self.assertEqual(plan.changes["lib/protocols/text-input-unstable-v3.xml"], "added")
         self.assertNotIn("src/unrelated.cpp", plan.changes)
         urls = [call.args[0].full_url for call in self.http.call_args_list]
-        self.assertEqual([url for url in urls if "main" in url], [prepare.API + "/git/ref/heads/main"])
+        self.assertEqual(urls[:2], [f"{prepare.API}/{path}" for path in (LATEST, TAG_REF)])
+        self.assertFalse(any("/heads/" in url for url in urls))
+        self.assertEqual(urls.count(f"{prepare.API}/{TAG_REF}"), 1)
         self.assertIn(prepare.API + "/" + self.version_path, urls)
         self.assertIn(prepare.API + "/" + self.commit_path, urls)
 
@@ -175,13 +185,89 @@ class PrepareLucioleTest(unittest.TestCase):
         self.assertEqual(self.package_contents(self.root), before)
         self.assertEqual(list(self.parent.iterdir()), [])
 
-    def test_unchanged_sha_only_resolves_main_and_creates_no_stage(self):
-        self.responses["git/ref/heads/main"]["object"]["sha"] = CURRENT
+    def test_accepted_release_and_sha_is_a_noop(self):
+        (self.package / CURRENT_NAME).rename(self.package / CANDIDATE_NAME)
+        self.responses[TAG_REF]["object"]["sha"] = CURRENT
+        self.responses[f"contents/VERSION?ref={CURRENT}"] = version_file()
         code, output, errors = self.run_cli("--stage-dir", str(self.parent))
         self.assertEqual((code, errors), (0, ""))
-        self.assertIn("up to date", output)
-        self.assertEqual(self.http.call_count, 1)
+        self.assertIn("up to date with upstream release v0.1.0", output)
+        self.assertEqual(self.http.call_count, 3)
         self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_same_release_version_with_a_different_sha_fails(self):
+        (self.package / CURRENT_NAME).rename(self.package / CANDIDATE_NAME)
+        with self.assertRaisesRegex(prepare.PreparationError, "different SHA"):
+            self.discover()
+
+    def test_release_cannot_reuse_an_accepted_snapshot_sha(self):
+        self.add_previous()
+        for sha in (CURRENT, OLD):
+            with self.subTest(sha=sha):
+                self.responses[TAG_REF]["object"]["sha"] = sha
+                self.responses[f"contents/VERSION?ref={sha}"] = version_file()
+                with self.assertRaisesRegex(prepare.PreparationError, "shares an accepted SHA"):
+                    self.discover()
+
+    def test_mismatched_version_is_rejected(self):
+        self.responses[self.version_path] = version_file(b"0.1.1")
+        with self.assertRaisesRegex(prepare.PreparationError, "does not match release tag"):
+            self.discover()
+
+    def test_drafts_and_prereleases_are_excluded(self):
+        stable = self.responses[LATEST].copy()
+        for flag in ("draft", "prerelease"):
+            with self.subTest(flag=flag):
+                self.http.reset_mock()
+                self.responses[LATEST] = stable | {flag: True}
+                with self.assertRaisesRegex(prepare.PreparationError, "published stable"):
+                    self.discover()
+                self.assertEqual(self.http.call_count, 1)
+
+    def test_malformed_latest_release_metadata_is_rejected(self):
+        stable = self.responses[LATEST].copy()
+        for response in (
+            [], b"<html>", {}, stable | {"draft": 0}, stable | {"prerelease": None},
+            b'{"draft":true,"draft":false,"prerelease":false,"tag_name":"v0.1.0"}',
+            *(stable | {"tag_name": tag} for tag in (
+                None, 1, "0.1.0", "v0.01.0", "v0.1.0-rc1", "v0.1.0+build", "v0.1.0\n",
+            )),
+        ):
+            with self.subTest(response=response):
+                self.http.reset_mock()
+                self.responses[LATEST] = response
+                with self.assertRaises(prepare.PreparationError):
+                    self.discover()
+                self.assertEqual(self.http.call_count, 1)
+
+    def test_annotated_tag_is_peeled_to_commit(self):
+        tag_sha, inner_sha = "a" * 40, "b" * 40
+        self.responses[TAG_REF]["object"] = {"type": "tag", "sha": tag_sha}
+        self.responses[f"git/tags/{tag_sha}"] = {
+            "sha": tag_sha, "object": {"type": "tag", "sha": inner_sha},
+        }
+        self.responses[f"git/tags/{inner_sha}"] = {
+            "sha": inner_sha, "object": {"type": "commit", "sha": HEAD},
+        }
+        self.assertEqual(self.discover().sha, HEAD)
+        urls = [call.args[0].full_url for call in self.http.call_args_list]
+        self.assertEqual(urls[:5], [f"{prepare.API}/{path}" for path in (
+            LATEST, TAG_REF, f"git/tags/{tag_sha}", f"git/tags/{inner_sha}", self.version_path,
+        )])
+
+    def test_unresolved_annotated_tag_is_rejected(self):
+        tag_sha = "a" * 40
+        self.responses[TAG_REF]["object"] = {"type": "tag", "sha": tag_sha}
+        for data in (
+            {"sha": OLD, "object": {"type": "commit", "sha": HEAD}},
+            {"sha": tag_sha, "object": {"type": "tag", "sha": tag_sha}},
+            {"sha": tag_sha, "object": {"type": "tree", "sha": HEAD_TREE}},
+            HTTPError(prepare.API, 404, "tag not found", None, None),
+        ):
+            with self.subTest(data=data):
+                self.responses[f"git/tags/{tag_sha}"] = data
+                with self.assertRaises(prepare.PreparationError):
+                    self.discover()
 
     def test_invalid_version(self):
         for version in (b"", b"v0.1.0", b"01.1.0", b"0.1.0-rc1", b"0.1.0\n0.2.0"):
@@ -201,10 +287,10 @@ class PrepareLucioleTest(unittest.TestCase):
 
     def test_invalid_sha_and_malformed_ref_response(self):
         for response in ([], b"<html>", {"object": {}}, {
-            "ref": "refs/heads/main", "object": {"type": "commit", "sha": "abc"},
+            "ref": "refs/tags/v0.1.0", "object": {"type": "commit", "sha": "abc"},
         }):
             with self.subTest(response=response):
-                self.responses["git/ref/heads/main"] = response
+                self.responses[TAG_REF] = response
                 with self.assertRaises(prepare.PreparationError):
                     self.discover()
 
@@ -218,13 +304,6 @@ class PrepareLucioleTest(unittest.TestCase):
         with self.assertRaisesRegex(prepare.PreparationError, "tree"):
             self.discover()
 
-    def test_invalid_committer_timestamp_is_rejected(self):
-        for date in ("2026-11-25T13:48:57", "2026-11-25T13:48:57+01:60", "2026-02-30T13:48:57Z"):
-            with self.subTest(date=date):
-                self.responses[self.commit_path]["committer"]["date"] = date
-                with self.assertRaisesRegex(prepare.PreparationError, "committer timestamp"):
-                    self.discover()
-
     def test_backward_and_divergent_history_are_rejected(self):
         for status in ("behind", "diverged", "identical"):
             with self.subTest(status=status):
@@ -236,18 +315,30 @@ class PrepareLucioleTest(unittest.TestCase):
         with self.assertRaisesRegex(prepare.PreparationError, "forward history"):
             self.discover()
 
-    def test_candidate_filename_collision(self):
-        self.responses[self.commit_path]["committer"]["date"] = "2026-11-24T20:37:31Z"
-        with self.assertRaisesRegex(prepare.PreparationError, "collision"):
-            self.discover()
-
     def test_non_forward_version_is_rejected_and_version_parts_sort_numerically(self):
-        self.responses[self.version_path] = version_file(b"0.0.9")
+        self.set_release("0.0.9")
         with self.assertRaisesRegex(prepare.PreparationError, "newer"):
             self.discover()
         (self.package / CURRENT_NAME).rename(self.package / CURRENT_NAME.replace("0.1.0", "0.9.0"))
-        self.responses[self.version_path] = version_file(b"0.10.0")
-        self.assertEqual(self.discover().filename, CANDIDATE_NAME.replace("0.1.0", "0.10.0"))
+        self.set_release("0.10.0")
+        self.assertEqual(self.discover().filename, "luciole-0.10.0.ebuild")
+
+    def test_mixed_and_release_only_inventories_rotate_in_portage_order(self):
+        (self.package / CURRENT_NAME).rename(self.package / CANDIDATE_NAME)
+        self.set_release("0.1.1")
+        self.assertEqual(self.discover().filename, "luciole-0.1.1.ebuild")
+        for oldest in (OLD_NAME, "luciole-0.0.9.ebuild"):
+            with self.subTest(oldest=oldest):
+                old_path = self.package / oldest
+                old_path.write_bytes(EBUILD.replace(CURRENT.encode(), OLD.encode()))
+                plan = self.discover()
+                self.assertEqual(plan.current.filename, CANDIDATE_NAME)
+                self.assertEqual(plan.previous.filename, oldest)
+                stage = prepare.stage(self.package, self.parent, plan)
+                self.assertEqual({path.name for path in (stage / prepare.PACKAGE).glob("*.ebuild")},
+                                 {CANDIDATE_NAME, plan.filename})
+                self.assertEqual((stage / prepare.PACKAGE / CANDIDATE_NAME).read_bytes(), EBUILD)
+                old_path.unlink()
 
     def test_missing_malformed_and_excess_ebuilds_are_rejected_before_http(self):
         current = self.package / CURRENT_NAME
@@ -257,7 +348,7 @@ class PrepareLucioleTest(unittest.TestCase):
         for name in ("luciole-9999.ebuild", "luciole-0.1.0_pre20261324203731.ebuild"):
             path = self.package / name
             path.write_bytes(EBUILD)
-            with self.assertRaisesRegex(prepare.PreparationError, "snapshot"):
+            with self.assertRaisesRegex(prepare.PreparationError, "ebuild|snapshot"):
                 self.discover()
             path.unlink()
         current.write_bytes(EBUILD)
@@ -267,7 +358,7 @@ class PrepareLucioleTest(unittest.TestCase):
             self.discover()
         self.http.assert_not_called()
 
-    def test_unexpected_assignments_and_duplicate_snapshot_shas_are_rejected(self):
+    def test_unexpected_assignments_and_duplicate_accepted_shas_are_rejected(self):
         path = self.package / CURRENT_NAME
         for content in (
             EBUILD.replace(b'MY_COMMIT="', b'OTHER="', 1),
