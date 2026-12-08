@@ -5,12 +5,92 @@
 This overlay packages Luciole, a native Wayland file manager, as
 `gui-apps/luciole` for `~amd64`.
 
+## Connect and install
+
+On Gentoo amd64, enable the `gentoo` repository as the overlay's master and
+use Git for synchronization. With administrator privileges, add this stanza
+to `/etc/portage/repos.conf/luciole-overlay.conf`
+if `repos.conf` is a directory, or to `/etc/portage/repos.conf` if it is a file.
+
+```ini
+[luciole-overlay]
+location = /var/db/repos/luciole-overlay
+sync-type = git
+sync-uri = https://github.com/vovanbl411/luciole-overlay.git
+auto-sync = yes
+```
+
+Run `emaint sync -r luciole-overlay` with administrator privileges to fetch
+the overlay into `/var/db/repos/luciole-overlay`. The `auto-sync` setting also
+includes it in regular Portage repository synchronization.
+
+On an `amd64` profile, allow the package's `~amd64` keyword. Add this entry to
+`/etc/portage/package.accept_keywords/luciole` if `package.accept_keywords` is
+a directory, or to `/etc/portage/package.accept_keywords` if it is a file.
+
+```text
+gui-apps/luciole::luciole-overlay ~amd64
+```
+
+Review the dependency plan first. If Portage reports missing keywords or
+USE settings, review the affected dependencies and add only the required
+entries for your profile. The ebuild requires `dev-libs/wayland-protocols`
+1.49 or newer. See the [build and session requirements](#build-and-session-requirements).
+
+```sh
+emerge --pretend --verbose gui-apps/luciole::luciole-overlay
+```
+
+When the plan resolves, run the installation with administrator privileges.
+Portage shows the plan again before asking for confirmation.
+
+```sh
+emerge --ask --verbose gui-apps/luciole::luciole-overlay
+```
+
+## Configure Luciole
+
+The `bat` and `bubblewrap` USE flags are enabled by default. To drop the
+dependencies for both features, add this entry to `/etc/portage/package.use/luciole`
+if `package.use` is a directory, or to `/etc/portage/package.use` if it is a
+file. Omit a flag from the entry if you want to keep its feature enabled.
+Rerun the install command after changing the flags. The `test` flag enables
+the upstream Meson suite.
+[Optional features](#optional-features)
+
+```text
+gui-apps/luciole::luciole-overlay -bat -bubblewrap
+```
+
+To use Luciole for application Open and Save dialogs, install
+`sys-apps/xdg-desktop-portal` and set `org.freedesktop.impl.portal.FileChooser=luciole`
+in the `[preferred]` section of your session's user portal configuration.
+Keep its other entries, then log out and back in to apply the change.
+[Upstream FileChooser setup](https://github.com/noctalia-dev/luciole/blob/cee9d89f85be28be2a7439f300edaccf13da9454/docs/user/file-picker.md)
+
+## Update and roll back
+
+Sync with `emaint sync -r luciole-overlay`, then rerun the dependency preview
+and installation commands above. To downgrade, select an exact version still
+in the synced overlay and pass that atom to both commands. For example, use
+`=gui-apps/luciole-1.0.0_pre20261207160647::luciole-overlay` while the retained
+snapshot is available. If you need Portage to keep the older version on later
+updates, mask newer versions in `/etc/portage/package.mask` until you are ready
+to upgrade.
+
 ## Stable release preparation
 
 The overlay tracks published stable Luciole releases through GitHub's
 `releases/latest` endpoint, which excludes drafts and prereleases. A canonical
 tag `vX.Y.Z` maps to `luciole-X.Y.Z.ebuild`. The tag resolves to a full commit
 SHA, which `MY_COMMIT` pins in the ebuild and in the GitHub source archive URL.
+The overlay keeps the `~amd64` keyword for stable upstream releases. It uses
+release metadata and commit-addressed archives from the upstream GitHub
+repository. The validator checks archive sizes and hashes against the thin
+Manifest.
+Stop if the source, downloaded files, or Manifest disagree. See the
+[validation](#validate-a-staged-release) and [publication recovery](#publication-recovery)
+procedures.
 
 The overlay keeps the two most recent accepted ebuilds once two are available.
 A candidate retains the newest accepted ebuild byte-for-byte and drops the
@@ -75,21 +155,6 @@ archives and runs `pkgcheck scan gui-apps/luciole --exit` and
 It reads the stage3 keyword policy, adds an exact candidate entry if
 `~amd64` is needed, and resolves with the candidate's `test` flag disabled.
 
-The pinned profile reports `ARCH=amd64` and `ACCEPT_KEYWORDS=amd64`.
-It needs `~amd64` for `wayland-protocols-1.49`, the version required by
-Luciole. The validator also uses exact-version USE entries for
-`gdk-pixbuf[jpeg]` for Luciole, `cairo[X]` and `libglvnd[X]` for GTK,
-`freetype[harfbuzz]` for Pango, `gcr:0[gtk]` through GVfs, and
-`mesa[wayland]` for the EGL/OpenGL ES dependency. These entries apply
-only inside the container.
-
-The separate Wayland dependency preview with `test` enabled used the same
-`emerge -pv --with-bdeps=y --autounmask=n` command. In the disposable
-container, it used `test` in place of `-test` for the exact Luciole atom
-and added `=media-libs/libheif-1.21.2 gdk-pixbuf` and
-`=media-video/ffmpeg-8.1.2 libaom webp x264` to `package.use`.
-The handoff records the mandatory preview with `test` disabled.
-
 When the checks pass, `handoff/` contains `handoff.json` and the generated
 Manifest and two ebuilds under `overlay/gui-apps/luciole/`. The JSON records
 the base commit, upstream pins and comparison, validation gates, file
@@ -103,13 +168,35 @@ integrity, and whether Portage can resolve dependencies. Compilation,
 upstream test execution, and runtime checks in a Wayland session are
 separate steps.
 
+### Recorded dependency previews
+
+The pinned profile reported `ARCH=amd64` and `ACCEPT_KEYWORDS=amd64`.
+It needed `~amd64` for `wayland-protocols-1.49`, the version required by
+Luciole. The validator used exact-version USE entries for
+`gdk-pixbuf[jpeg]` for Luciole, `cairo[X]` and `libglvnd[X]` for GTK,
+`freetype[harfbuzz]` for Pango, `gcr:0[gtk]` through GVfs, and
+`mesa[wayland]` for the EGL/OpenGL ES dependency. These entries applied
+only inside the container.
+
+The separate Wayland dependency preview with `test` enabled used the same
+`emerge -pv --with-bdeps=y --autounmask=n` command. In the disposable
+container, it used `test` in place of `-test` for the exact Luciole atom
+and added `=media-libs/libheif-1.21.2 gdk-pixbuf` and
+`=media-video/ffmpeg-8.1.2 libaom webp x264` to `package.use`.
+The handoff records the mandatory preview with `test` disabled.
+
 ## Release updates on GitHub
 
 The **Prepare Luciole release** workflow is scheduled for 06:43 UTC daily.
 To run it manually, select `main` in the Actions tab. Enable `dry_run` to
 report open-PR status, the current and proposed versions and SHAs, rotation,
 and upstream packaging changes without staging a candidate. Push and pull
-request CI runs the offline Python tests.
+request CI runs the offline Python tests. To run the same tests locally, use
+Python 3.10 or later from the overlay root.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+```
 
 The prepare job has read access to contents and pull requests. An open PR
 from this repository to `main` pauses candidate preparation if it uses
@@ -120,13 +207,10 @@ requests. It downloads the verified handoff by artifact ID from the same run
 and checks the base commit, checksums, and exact package diff. The successful
 prepare job supplies the Gentoo validation evidence. The checksum check verifies the transferred files.
 
-The owner reviews the Draft PR, including upstream packaging changes and
-the ebuild and Manifest diff, completes any build or runtime checks needed
-for acceptance, then marks the PR ready and merges it manually. If a push
-succeeds but PR creation fails, rerun the workflow. It can reuse the branch
-when its only parent is the same base and its complete tree matches. An
-advanced base requires a fresh handoff. A conflicting branch stops the run
-and needs owner review.
+Before merging, the owner checks the target branch, exact candidate commit,
+upstream packaging changes, final ebuild and Manifest diff, and required check
+results for that candidate. The owner completes any build or runtime checks
+needed for acceptance, marks the Draft PR ready, and merges it manually.
 
 Keep `main` as the default branch for the schedule. In **Settings → Actions
 → General**, enable **Allow GitHub Actions to create
@@ -134,6 +218,15 @@ and approve pull requests** and allow the pinned `actions/checkout`,
 `actions/upload-artifact`, and `actions/download-artifact` revisions if
 the repository uses an action allowlist. Repository rules must allow the
 workflow to create `automation/luciole-*` branches. [GitHub Actions repository settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)
+
+### Publication recovery
+
+After a failure, check the last completed step in the workflow log and whether
+the automation branch or a PR already exists. If the branch was pushed but PR
+creation failed, rerun the workflow. It can reuse the branch when its only
+parent is the same base and its complete tree matches. An advanced base
+requires a fresh handoff. A conflicting branch stops the run and needs owner
+review.
 
 ## Build and session requirements
 
