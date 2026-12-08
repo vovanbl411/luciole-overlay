@@ -1,5 +1,4 @@
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
 import hashlib
 from io import StringIO
 from pathlib import Path
@@ -16,7 +15,7 @@ from scripts import validate_luciole as validation
 BASE, OLD, CURRENT, NEW = (character * 40 for character in "1234")
 OLD_VERSION = "0.1.0_pre20261123203731"
 CURRENT_VERSION = "0.1.0_pre20261124203731"
-NEW_VERSION = "0.1.0_pre20261125134857"
+NEW_VERSION = "0.1.0"
 
 
 def ebuild(version):
@@ -49,18 +48,21 @@ class HandoffTest(unittest.TestCase):
             Path("profiles/repo_name"): b"luciole-overlay\n",
         }
 
-    def make_stage(self, *, rotation=False):
+    def make_stage(self, *, rotation=False, current=CURRENT_VERSION, candidate=NEW_VERSION):
+        self.current, self.candidate = current, candidate
+        if current != CURRENT_VERSION:
+            self.base[ebuild(current)] = self.base.pop(ebuild(CURRENT_VERSION))
         if rotation:
-            self.base[ebuild(OLD_VERSION)] = self.base[ebuild(CURRENT_VERSION)].replace(CURRENT.encode(), OLD.encode())
+            self.base[ebuild(OLD_VERSION)] = self.base[ebuild(current)].replace(CURRENT.encode(), OLD.encode())
             self.base[validation.MANIFEST] = self.old_record + self.current_record
         for path, content in self.base.items():
             target = self.accepted / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        self.snapshots = prepare.read_snapshots(self.accepted / validation.PACKAGE)
+        self.snapshots = prepare.read_accepted_ebuilds(self.accepted / validation.PACKAGE)
         self.plan = prepare.Discovery(
-            self.snapshots[-1], self.snapshots[0] if rotation else None, NEW, "0.1.0",
-            ebuild(NEW_VERSION).name, datetime(2026, 11, 25, 13, 48, 57, tzinfo=timezone.utc),
+            self.snapshots[-1], self.snapshots[0] if rotation else None, NEW, candidate,
+            ebuild(candidate).name,
             dict.fromkeys(prepare.PACKAGING_FILES, "unchanged"),
         )
         self.stage = prepare.stage(self.accepted / validation.PACKAGE, self.staging, self.plan)
@@ -69,7 +71,7 @@ class HandoffTest(unittest.TestCase):
 
     def container(self, _work, repository, result, _snapshots, _receipt):
         self.assertEqual({path.name for path in (repository / validation.PACKAGE).glob("*.ebuild")},
-                         {ebuild(CURRENT_VERSION).name, ebuild(NEW_VERSION).name})
+                         {ebuild(self.current).name, ebuild(self.candidate).name})
         self.assertEqual((repository / validation.MANIFEST).read_bytes(), self.base[validation.MANIFEST])
         (result / "Manifest").write_bytes(self.generated)
 
@@ -102,6 +104,21 @@ class HandoffTest(unittest.TestCase):
         self.assertFalse((artifact / "overlay" / ebuild(OLD_VERSION)).exists())
         self.assertNotIn(self.old_record, (artifact / "overlay" / validation.MANIFEST).read_bytes())
         self.assertEqual((self.accepted / validation.MANIFEST).read_bytes(), self.old_record + self.current_record)
+
+    def test_release_handoff_rotates_out_last_snapshot(self):
+        candidate = "0.1.1"
+        self.make_stage(rotation=True, current=NEW_VERSION, candidate=candidate)
+        artifact = validation.validate_stage(self.stage, self.accepted)
+        self.verify(artifact)
+        metadata = validation.read_json(artifact / "handoff.json")
+        self.assertEqual(metadata["expected_diff"], {
+            "add": [str(ebuild(candidate))],
+            "delete": [str(ebuild(OLD_VERSION))],
+            "modify": [str(validation.MANIFEST)],
+        })
+        retained = artifact / "overlay" / ebuild(NEW_VERSION)
+        self.assertEqual(retained.read_bytes(), self.base[ebuild(NEW_VERSION)])
+        self.assertEqual((artifact / "overlay" / validation.MANIFEST).read_bytes(), self.generated)
 
     def test_staging_rejects_ebuild_content_changes_and_unexpected_inventory(self):
         self.make_stage()
@@ -168,6 +185,32 @@ class HandoffTest(unittest.TestCase):
         path.write_bytes(self.base[ebuild(CURRENT_VERSION)])
         path.chmod(0o755)
         with self.assertRaisesRegex(gentoo.ValidationError, "non-executable"):
+            self.verify(artifact)
+
+    def test_handoff_requires_release_identity_and_current_schema(self):
+        self.make_stage(rotation=True)
+        artifact = validation.validate_stage(self.stage, self.accepted)
+        metadata_path = artifact / "handoff.json"
+        data = validation.read_json(metadata_path)
+        for version in (CURRENT_VERSION, "v0.1.0", "00.1.0", "0.1.0_rc1"):
+            with self.subTest(version=version):
+                data["candidate"]["version"] = version
+                validation.write_json(metadata_path, data)
+                with self.assertRaisesRegex(gentoo.ValidationError, "candidate version"):
+                    self.verify(artifact)
+        data["candidate"]["version"] = "0.0.9"
+        validation.write_json(metadata_path, data)
+        with self.assertRaisesRegex(gentoo.ValidationError, "must be newer"):
+            self.verify(artifact)
+        data["candidate"]["version"] = NEW_VERSION
+        data["candidate"]["sha"] = OLD
+        validation.write_json(metadata_path, data)
+        with self.assertRaisesRegex(gentoo.ValidationError, "overlaps"):
+            self.verify(artifact)
+        data["candidate"]["sha"] = NEW
+        data["schema_version"] = 1
+        validation.write_json(metadata_path, data)
+        with self.assertRaisesRegex(gentoo.ValidationError, "Unsupported handoff schema"):
             self.verify(artifact)
 
     def test_handoff_rejects_path_traversal_in_metadata(self):

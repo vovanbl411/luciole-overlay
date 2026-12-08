@@ -1,5 +1,4 @@
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
 import io
 import os
 from pathlib import Path
@@ -16,7 +15,8 @@ from scripts import validate_luciole as validation
 from test_validate_luciole import CURRENT, CURRENT_VERSION, NEW, NEW_VERSION, OLD, OLD_VERSION, ebuild, record
 
 
-BRANCH = f"automation/luciole-{NEW[:12]}"
+BRANCH = f"automation/luciole-release-{NEW[:12]}"
+LEGACY_BRANCH = f"automation/luciole-{OLD[:12]}"
 BRANCH_REF = f"refs/heads/{BRANCH}"
 
 
@@ -43,10 +43,9 @@ class PrepareActionsTest(unittest.TestCase):
         self.parent.mkdir()
         self.output = workspace / "output"
         (self.root / ebuild(CURRENT_VERSION)).write_bytes(b'MY_COMMIT="' + CURRENT.encode() + b'"\n')
-        self.snapshot, = prepare.read_snapshots(package)
+        self.accepted_ebuild, = prepare.read_accepted_ebuilds(package)
         self.plan = prepare.Discovery(
-            self.snapshot, None, NEW, "0.1.0", ebuild(NEW_VERSION).name,
-            datetime(2026, 11, 25, 13, 48, 57, tzinfo=timezone.utc),
+            self.accepted_ebuild, None, NEW, NEW_VERSION, ebuild(NEW_VERSION).name,
             {"meson.build": "modified"},
         )
         self.request = self.enterContext(patch.object(prepare, "overlay_request", return_value=[]))
@@ -61,18 +60,23 @@ class PrepareActionsTest(unittest.TestCase):
         return dict(line.split("=", 1) for line in self.output.read_text().splitlines())
 
     def test_no_upstream_update(self):
-        self.discover.return_value = self.snapshot
+        path = self.root / ebuild(CURRENT_VERSION)
+        release_path = self.root / ebuild(NEW_VERSION)
+        path.rename(release_path)
+        self.discover.return_value, = prepare.read_accepted_ebuilds(release_path.parent)
         self.assertEqual(self.run_cli("--stage-dir", str(self.parent)), 0)
         self.assertEqual(self.outputs()["status"], "up_to_date")
         self.assertEqual(self.outputs()["has_candidate"], "false")
         self.assertEqual(list(self.parent.iterdir()), [])
 
-    def test_existing_automated_pr_skips_discovery(self):
-        self.request.return_value = [pr()]
-        self.assertEqual(self.run_cli("--stage-dir", str(self.parent)), 0)
-        self.assertEqual(self.outputs()["status"], "open_pr")
-        self.assertEqual(self.outputs()["open_pr"], "17")
-        self.discover.assert_not_called()
+    def test_legacy_and_release_prs_skip_discovery(self):
+        for head in (LEGACY_BRANCH, BRANCH):
+            with self.subTest(head=head):
+                self.request.return_value = [pr(head=head)]
+                self.assertEqual(self.run_cli("--stage-dir", str(self.parent)), 0)
+                self.assertEqual(self.outputs()["status"], "open_pr")
+                self.assertEqual(self.outputs()["open_pr"], "17")
+                self.discover.assert_not_called()
 
     def test_unrelated_prs_do_not_block_machine_readable_preparation(self):
         self.request.return_value = [
@@ -111,9 +115,9 @@ class PrepareActionsTest(unittest.TestCase):
     def test_malformed_and_paginated_open_pr_responses(self):
         self.request.return_value = [{}]
         with self.assertRaisesRegex(prepare.PreparationError, "Malformed"):
-            prepare.open_snapshot_pr()
+            prepare.open_automation_pr()
         self.request.side_effect = [[pr(head="owner/fix")] * 100, [pr()]]
-        self.assertEqual(prepare.open_snapshot_pr(), 17)
+        self.assertEqual(prepare.open_automation_pr(), 17)
         self.assertIn("page=2", self.request.call_args.args[0])
 
 
@@ -121,14 +125,14 @@ class GitHubRequestTest(unittest.TestCase):
     def test_auth_is_scoped_to_the_initial_request(self):
         with patch.dict(prepare.os.environ, {"GITHUB_TOKEN": "test-token"}):
             with patch.object(prepare, "urlopen", return_value=io.BytesIO(b"[]")) as urlopen:
-                self.assertIsNone(prepare.open_snapshot_pr())
+                self.assertIsNone(prepare.open_automation_pr())
                 request = urlopen.call_args.args[0]
                 self.assertEqual(request.unredirected_hdrs["Authorization"], "Bearer test-token")
                 self.assertNotIn("Authorization", request.headers)
             error = HTTPError("https://api.github.com/", 403, "forbidden", None, None)
             with patch.object(prepare, "urlopen", side_effect=error):
                 with self.assertRaisesRegex(prepare.PreparationError, "HTTP 403"):
-                    prepare.open_snapshot_pr()
+                    prepare.open_automation_pr()
 
 
 class PublishTest(unittest.TestCase):
@@ -140,7 +144,8 @@ class PublishTest(unittest.TestCase):
         self.remote = self.workspace / "remote.git"
         self.artifact = self.workspace / "handoff"
         self.stdout = self.enterContext(redirect_stdout(io.StringIO()))
-        self.open_pr = self.enterContext(patch.object(prepare, "open_snapshot_pr", return_value=None))
+        self.check_open_pr = prepare.open_automation_pr
+        self.open_pr = self.enterContext(patch.object(prepare, "open_automation_pr", return_value=None))
         self.request = self.enterContext(patch.object(prepare, "overlay_request", return_value={"number": 20, "draft": True}))
 
     def fixture(self, *, rotation=False):
@@ -171,7 +176,6 @@ class PublishTest(unittest.TestCase):
         git(self.root, "push", str(self.remote), "main")
         receipt = {
             "candidate": {"version": NEW_VERSION, "sha": NEW},
-            "committed_at": "2026-11-25T13:48:57+00:00",
             "packaging_changes": dict.fromkeys(prepare.PACKAGING_FILES, "unchanged") | {"meson.build": "modified"},
         }
         self.transferred = {
@@ -268,11 +272,13 @@ class PublishTest(unittest.TestCase):
 
     def test_open_pr_prevents_branch_creation(self):
         self.fixture()
-        self.open_pr.return_value = 17
+        # Exercise the real check against a legacy snapshot PR at publication.
+        self.open_pr.side_effect = self.check_open_pr
+        self.request.return_value = [pr(head=LEGACY_BRANCH)]
         self.publish()
         self.assertEqual(git(self.remote, "branch", "--list", BRANCH), b"")
         self.assertEqual(git(self.root, "status", "--porcelain"), b"")
-        self.request.assert_not_called()
+        self.request.assert_called_once_with("pulls?state=open&base=main&per_page=100&page=1")
 
     def test_pr_request_contains_review_details_and_draft_target(self):
         self.fixture(rotation=True)
@@ -280,7 +286,7 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(result["head"], BRANCH)
         self.assertEqual(result["base"], "main")
         self.assertIs(result["draft"], True)
-        self.assertEqual(result["title"], f"[snapshot-update] Luciole {NEW_VERSION}")
+        self.assertEqual(result["title"], f"[release-update] Luciole {NEW_VERSION}")
         for expected in (CURRENT, NEW, CURRENT_VERSION, NEW_VERSION, OLD_VERSION,
                          self.metadata["compare_url"], 'modified "meson.build"', "Compilation", "runtime testing"):
             self.assertIn(expected, result["body"])

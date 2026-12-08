@@ -1,4 +1,4 @@
-"""Apply a verified Luciole handoff and open its draft snapshot pull request."""
+"""Apply a verified Luciole handoff and open its draft release pull request."""
 
 import argparse
 import base64
@@ -75,7 +75,7 @@ def pull_request(metadata: dict, branch: str) -> dict:
     deleted = metadata["expected_diff"]["delete"]
     rotation = (
         f"Retain `{previous['version']}`. "
-        + (f"Remove `{Path(deleted[0]).name}`." if deleted else "Retain both snapshots after adding the candidate.")
+        + (f"Remove `{Path(deleted[0]).name}`." if deleted else "Keep both ebuilds after adding the candidate.")
     )
     packaging = metadata["packaging_changes"]
     changes = "\n".join(f"{status} {json.dumps(path)}" for path, status in sorted(packaging.items()))
@@ -83,11 +83,11 @@ def pull_request(metadata: dict, branch: str) -> dict:
         status in {"added", "removed", "modified"} for status in packaging.values()
     ) else "The monitored upstream packaging files are unchanged."
     return {
-        "title": f"[snapshot-update] Luciole {candidate['version']}",
+        "title": f"[release-update] Luciole {candidate['version']}",
         "base": "main",
         "head": branch,
         "draft": True,
-        "body": f"""## Snapshot
+        "body": f"""## Stable release
 
 | | Package version | Upstream SHA |
 | --- | --- | --- |
@@ -165,13 +165,13 @@ def push_new_branch(root: Path, remote: str, head: str, branch_ref: str, env: di
 
 
 def publish(root: Path, artifact: Path, *, remote: str = REMOTE, env: dict | None = None) -> None:
-    if number := prepare.open_snapshot_pr():
-        print(f"Automated Luciole snapshot PR #{number} is already open.")
+    if number := prepare.open_automation_pr():
+        print(f"Automated Luciole update PR #{number} is already open.")
         return
     metadata = apply_handoff(root, artifact)
     base = metadata["base_commit"]
     candidate = metadata["candidate"]
-    branch = f"automation/luciole-{candidate['sha'][:12]}"
+    branch = f"automation/luciole-release-{candidate['sha'][:12]}"
     branch_ref = f"refs/heads/{branch}"
     tree = git(root, "write-tree").decode("ascii").strip()
     refs = remote_refs(root, remote, branch_ref, env)
@@ -190,8 +190,8 @@ def publish(root: Path, artifact: Path, *, remote: str = REMOTE, env: dict | Non
             "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
             "commit-tree", tree, "-p", base, "-m", f"update: Luciole {candidate['version']}",
         ).decode("ascii").strip()
-        if number := prepare.open_snapshot_pr():
-            print(f"Automated Luciole snapshot PR #{number} is already open.")
+        if number := prepare.open_automation_pr():
+            print(f"Automated Luciole update PR #{number} is already open.")
             return
         refs = remote_refs(root, remote, branch_ref, env)
         require_main(refs, base)
@@ -205,8 +205,8 @@ def publish(root: Path, artifact: Path, *, remote: str = REMOTE, env: dict | Non
         require_main(refs, base)
         if refs.get(branch_ref) != head:
             raise PublicationError("The automation branch changed before draft PR creation.")
-        if number := prepare.open_snapshot_pr():
-            print(f"Automated Luciole snapshot PR #{number} is already open.")
+        if number := prepare.open_automation_pr():
+            print(f"Automated Luciole update PR #{number} is already open.")
             return
         created = prepare.overlay_request("pulls", payload=pull_request(metadata, branch))
         number = prepare.field(created, "number")
@@ -228,7 +228,7 @@ def main() -> int:
     try:
         if args.command == "apply":
             metadata = apply_handoff(args.repository, args.artifact)
-            print(f"Staged verified snapshot {metadata['candidate']['version']}.")
+            print(f"Staged verified release {metadata['candidate']['version']}.")
         else:
             token = os.environ.get("GITHUB_TOKEN")
             if (

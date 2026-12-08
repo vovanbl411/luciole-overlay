@@ -1,4 +1,4 @@
-name: Prepare Luciole snapshot
+name: Prepare Luciole release
 
 on:
   schedule:
@@ -13,6 +13,7 @@ on:
 permissions: {}
 
 concurrency:
+  # Share the group with any snapshot workflow run queued before the rename.
   group: luciole-snapshot
   cancel-in-progress: false
 
@@ -100,7 +101,7 @@ jobs:
           artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
           path: ${{ runner.temp }}/luciole-handoff
           merge-multiple: true
-      - name: Publish the verified snapshot as a draft PR
+      - name: Publish the verified release as a draft PR
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -B scripts/publish_luciole.py publish "$RUNNER_TEMP/luciole-handoff"

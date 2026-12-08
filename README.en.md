@@ -5,13 +5,17 @@
 This overlay packages Luciole, a native Wayland file manager, as
 `gui-apps/luciole` for `~amd64`.
 
-## Snapshot preparation
+## Stable release preparation
 
-Snapshots use `<VERSION>_pre<YYYYMMDDHHMMSS>`, where `VERSION` is the
-upstream `X.Y.Z` version and the suffix is the commit's committer timestamp
-in UTC. The ebuild filenames and their `MY_COMMIT` values record the
-accepted snapshots. The latest ebuild is current. A staged update keeps it
-as the previous snapshot and drops the oldest ebuild if two are present.
+The overlay tracks published stable Luciole releases through GitHub's
+`releases/latest` endpoint, which excludes drafts and prereleases. A canonical
+tag `vX.Y.Z` maps to `luciole-X.Y.Z.ebuild`. The tag resolves to a full commit
+SHA, which `MY_COMMIT` pins in the ebuild and in the GitHub source archive URL.
+
+The overlay keeps the two most recent accepted ebuilds once two are available.
+A candidate retains the newest accepted ebuild byte-for-byte and drops the
+oldest if two are present. Existing `X.Y.Z_preYYYYMMDDHHMMSS` snapshot ebuilds
+remain valid during the transition and rotate out in Portage version order.
 
 Run from the overlay root with Python 3.10 or later and access to the public
 GitHub API.
@@ -21,10 +25,17 @@ python3 scripts/prepare_luciole.py --dry-run
 python3 scripts/prepare_luciole.py --stage-dir /tmp
 ```
 
-Each invocation resolves upstream `main` once and uses that commit for
-discovery. The dry run prints the version, SHA, rotation, and upstream
-packaging changes without creating files. If the current ebuild already
-pins that commit, both commands exit without staging anything.
+The dry run prints the release version, SHA, rotation, and changes to
+upstream packaging files without creating files. The script checks `VERSION`
+at the resolved SHA against the release tag. An already accepted release at
+the same SHA exits successfully without staging. A new release must have a
+newer version and descend from the current source commit.
+
+Preparation stops if release metadata is invalid, an accepted tag points to
+a different SHA, history diverges, or the version regresses. Check the
+upstream release and accepted pins before retrying. A release that shares a SHA with an accepted snapshot
+requires an owner decision because the ebuilds would reference the same
+distfile.
 
 Preparation creates a new directory under the specified staging parent
 outside the checkout. It copies the package files and adds a candidate
@@ -33,7 +44,7 @@ files are listed for owner review and recorded in `candidate.json`. The
 staging directory starts with the accepted Manifest and an `INCOMPLETE.txt`
 marker.
 
-## Validate a staged snapshot
+## Validate a staged release
 
 Validation needs Docker with Linux amd64 support, Git, and network access
 for the pinned images, distfiles, and validation tools. It uses this Gentoo
@@ -84,28 +95,30 @@ Manifest and two ebuilds under `overlay/gui-apps/luciole/`. The JSON records
 the base commit, upstream pins and comparison, validation gates, file
 checksums, and the expected additions, modifications, and deletions. The
 validator verifies these files against the base before removing the
-incomplete marker. A failed gate leaves the candidate incomplete.
+incomplete marker. If a check fails, use the validation output to diagnose
+the error and prepare a fresh stage before retrying.
 
 Preparation stages package files. Validation checks metadata, distfile
 integrity, and whether Portage can resolve dependencies. Compilation,
 upstream test execution, and runtime checks in a Wayland session are
 separate steps.
 
-## Snapshot updates on GitHub
+## Release updates on GitHub
 
-The **Prepare Luciole snapshot** workflow is scheduled for 06:43 UTC daily.
+The **Prepare Luciole release** workflow is scheduled for 06:43 UTC daily.
 To run it manually, select `main` in the Actions tab. Enable `dry_run` to
 report open-PR status, the current and proposed versions and SHAs, rotation,
 and upstream packaging changes without staging a candidate. Push and pull
 request CI runs the offline Python tests.
 
 The prepare job has read access to contents and pull requests. An open PR
-from this repository's `automation/luciole-<12 SHA characters>` namespace
-to `main` pauses candidate preparation. The publish job has write access to
-contents and pull requests. It downloads the artifact ID returned by the
-successful prepare job in the same run and checks the base commit, checksums,
-and exact package diff. The successful prepare job supplies the Gentoo
-validation evidence. The checksum check verifies the transferred files.
+from this repository to `main` pauses candidate preparation if it uses
+`automation/luciole-release-<12 SHA characters>` or the legacy
+`automation/luciole-<12 SHA characters>` branch name. The publish job checks
+for both before opening a draft PR. It has write access to contents and pull
+requests. It downloads the verified handoff by artifact ID from the same run
+and checks the base commit, checksums, and exact package diff. The successful
+prepare job supplies the Gentoo validation evidence. The checksum check verifies the transferred files.
 
 The owner reviews the Draft PR, including upstream packaging changes and
 the ebuild and Manifest diff, completes any build or runtime checks needed
