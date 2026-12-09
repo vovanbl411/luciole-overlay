@@ -1,0 +1,300 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+import prepare_release as prepare
+import publish_release as publish
+from overlay_policy import OverlayPolicyError
+from release_handoff import MANIFEST, archive_integrity, git, read_artifact
+from test_prepare_release import COMMIT, TAG_OBJECT, copy_overlay, source_evidence
+from test_release_handoff import dist_line
+
+TAG = "v5.7.0"
+BRANCH = f"automation/luciole-{TAG}"
+REF = f"refs/heads/{BRANCH}"
+
+
+class PublishTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name)
+        self.root = self.temp / "overlay"
+        self.root.mkdir()
+        self.base = copy_overlay(self.root)
+        self.remote = self.temp / "remote.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(self.remote)], check=True)
+        git(self.root, "remote", "add", "origin", str(self.remote))
+        git(self.root, "push", "origin", "HEAD:refs/heads/main")
+        git(self.root, "checkout", "--detach", self.base)
+        self.env = {"GITHUB_SHA": self.base, "RUNNER_TEMP": str(self.temp), "GITHUB_RUN_ID": "100",
+                    "GITHUB_RUN_ATTEMPT": "1", "GITHUB_STEP_SUMMARY": str(self.temp / "summary"),
+                    "PREPARE_ATTEMPT": "1", "GITHUB_REPOSITORY": publish.REPOSITORY, "GITHUB_REF": publish.MAIN_REF,
+                    "GITHUB_WORKFLOW_REF": f"{publish.REPOSITORY}/.github/workflows/release-watcher.yml@{publish.MAIN_REF}",
+                    "GITHUB_EVENT_NAME": "schedule", "PREPARE_RESULT": "success", "DRY_RUN": "false",
+                    "ARTIFACT_ID": "200", "RELEASE_TAG": TAG}
+
+    def test_origin_matches_checkout_and_rejects_rewrites(self):
+        correct = publish.REMOTE_URL.removesuffix(".git")
+        for url in (correct, publish.REMOTE_URL):
+            git(self.root, "remote", "set-url", "origin", url)
+            publish.verify_origin(self.root, publish.REMOTE_URL, None)
+        for url in ("https://github.com/other/repo", "https://user@github.com/vovanbl411/luciole-overlay"):
+            git(self.root, "remote", "set-url", "origin", url)
+            with self.assertRaises(OverlayPolicyError):
+                publish.verify_origin(self.root, publish.REMOTE_URL, None)
+        git(self.root, "remote", "set-url", "origin", correct)
+        git(self.root, "config", "url.https://evil.invalid/.insteadOf", correct)
+        with self.assertRaises(OverlayPolicyError):
+            publish.verify_origin(self.root, publish.REMOTE_URL, None)
+        git(self.root, "config", "--unset", "url.https://evil.invalid/.insteadOf")
+        git(self.root, "remote", "set-url", "origin", "https://evil.invalid/repo")
+        git(self.root, "config", f"url.{correct}.insteadOf", "https://evil.invalid/repo")
+        with self.assertRaises(OverlayPolicyError):
+            publish.verify_origin(self.root, publish.REMOTE_URL, None)
+        git(self.root, "config", "--unset", f"url.{correct}.insteadOf")
+        git(self.root, "remote", "set-url", "origin", correct)
+        git(self.root, "remote", "set-url", "--add", "--push", "origin", correct)
+        git(self.root, "remote", "set-url", "--add", "--push", "origin", publish.REMOTE_URL)
+        with self.assertRaises(OverlayPolicyError):
+            publish.verify_origin(self.root, publish.REMOTE_URL, None)
+
+    def make_artifact(self):
+        def download(tag, commit, path):
+            path.write_bytes(b"verified")
+            return archive_integrity(path)
+
+        def gentoo(workspace, distdir):
+            self.assertTrue((workspace / ".git").is_dir())
+            self.assertEqual(git(workspace, "remote"), b"")
+            cache = workspace / "metadata/md5-cache/gui-apps/luciole-5.7.0"
+            cache.parent.mkdir(parents=True)
+            cache.write_text("generated cache")
+            integrity = archive_integrity(self.temp / f"luciole-distfiles/luciole-{COMMIT}.tar.gz")
+            fallback = (self.root / MANIFEST).read_bytes().splitlines(keepends=True)[1]
+            (workspace / MANIFEST).write_bytes(fallback + dist_line(COMMIT, integrity))
+
+        with patch.object(prepare, "inspect_upstream", return_value=source_evidence()), \
+             patch.object(prepare, "download_source", side_effect=download), patch.object(prepare, "validate_candidate", side_effect=gentoo), patch.object(prepare, "validate_resolver"):
+            prepare.prepare(self.root, TAG, COMMIT, TAG_OBJECT, False, self.env)
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
+        evidence, candidate_patch = read_artifact(self.temp / "release-handoff")
+        self.assertNotIn(b"metadata/md5-cache", candidate_patch)
+        self.assertNotIn(b"metadata/md5-cache", git(self.temp / "luciole-overlay", "ls-tree", "-r", evidence["tree"]))
+        return evidence, candidate_patch
+
+    def stage(self, evidence, candidate_patch):
+        provenance = {key: value for key, value in source_evidence().items() if key not in {"url", "packaging_changes"}}
+        with patch.object(publish, "upstream_tag", return_value=provenance):
+            return publish.stage_candidate(self.root, evidence, candidate_patch, self.env)
+
+    def test_preflight_validates_original_attempt_not_current_attempt(self):
+        env = {**self.env, "GITHUB_RUN_ATTEMPT": "2", "ARTIFACT_DIGEST": "a" * 64}
+        jobs = {"total_count": 1, "jobs": [{"name": "Update / Prepare", "head_sha": self.base,
+                                             "run_id": 100, "run_attempt": 1, "conclusion": "success"}]}
+        artifact = {"id": 200, "name": "release-handoff-100-1", "digest": "sha256:" + "a" * 64,
+                    "expired": False, "workflow_run": {"id": 100, "head_sha": self.base, "head_branch": "main"}}
+        with patch.object(publish, "verify_origin"), patch.object(publish, "gh_api", side_effect=[jobs, artifact]) as api:
+            publish.publication_preflight(self.root, env, None)
+        self.assertIn("/attempts/1/jobs", api.call_args_list[0].args[0])
+        for changed in ({"expired": True}, {"name": "release-handoff-100-2"}, {"digest": "sha256:" + "b" * 64}):
+            with self.subTest(changed=changed), patch.object(publish, "verify_origin"), \
+                 patch.object(publish, "gh_api", side_effect=[jobs, {**artifact, **changed}]), self.assertRaises(OverlayPolicyError):
+                publish.publication_preflight(self.root, env, None)
+        jobs["jobs"][0]["conclusion"] = "failure"
+        with patch.object(publish, "verify_origin"), patch.object(publish, "gh_api", return_value=jobs), self.assertRaises(OverlayPolicyError):
+            publish.publication_preflight(self.root, env, None)
+
+    def test_dry_run_and_untrusted_context_rejected(self):
+        for changed in ({"DRY_RUN": "true"}, {"GITHUB_REF": "refs/heads/feature"},
+                        {"PREPARE_RESULT": "failure"}, {"GITHUB_WORKFLOW_REF": "untrusted"}):
+            with self.subTest(changed=changed), patch.object(publish, "gh_api") as api, self.assertRaises(OverlayPolicyError):
+                publish.publication_preflight(self.root, {**self.env, **changed}, None)
+            api.assert_not_called()
+
+    def test_candidate_tree_or_patch_tampering_is_rejected(self):
+        evidence, candidate_patch = self.make_artifact()
+        evidence["tree"] = "0" * 40
+        with self.assertRaisesRegex(OverlayPolicyError, "Candidate tree"):
+            self.stage(evidence, candidate_patch)
+        self.assertIsNone(publish.remote_ref(self.root, REF, None))
+
+    def test_candidate_pin_must_match_source_evidence(self):
+        evidence, candidate_patch = self.make_artifact()
+        clone = self.temp / "wrong-source"
+        subprocess.run(["git", "clone", "--no-local", "-q", str(self.root), str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "apply", "--index", "-"], input=candidate_patch, check=True)
+        candidate = clone / "gui-apps/luciole/luciole-5.7.0.ebuild"
+        candidate.write_text(candidate.read_text().replace(COMMIT, "e" * 40))
+        git(clone, "add", str(candidate.relative_to(clone)))
+        evidence["tree"] = git(clone, "write-tree").decode().strip()
+        changed_patch = git(clone, "diff", "--cached", "--binary", "--full-index", "--no-renames")
+        with self.assertRaisesRegex(OverlayPolicyError, "source pins"):
+            self.stage(evidence, changed_patch)
+
+    def test_changed_patch_is_rejected_by_tree(self):
+        evidence, candidate_patch = self.make_artifact()
+        clone = self.temp / "changed-candidate"
+        subprocess.run(["git", "clone", "--no-local", "-q", str(self.root), str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "apply", "--index", "-"], input=candidate_patch, check=True)
+        with (clone / "README.md").open("a") as readme:
+            readme.write("altered candidate\n")
+        git(clone, "add", "README.md")
+        changed_patch = git(clone, "diff", "--cached", "--binary", "--full-index", "--no-renames")
+        with self.assertRaisesRegex(OverlayPolicyError, "Candidate tree"):
+            self.stage(evidence, changed_patch)
+        self.assertIsNone(publish.remote_ref(self.root, REF, None))
+
+    def test_extra_path_and_file_type_are_rejected(self):
+        evidence, candidate_patch = self.make_artifact()
+        for name, mode in (("unexpected", "100644"), ("README.md", "100755")):
+            with self.subTest(name=name):
+                clone = self.temp / ("clone-" + mode)
+                subprocess.run(["git", "clone", "--no-local", "-q", str(self.root), str(clone)], check=True)
+                subprocess.run(["git", "-C", str(clone), "apply", "--index", "-"], input=candidate_patch, check=True)
+                if name == "unexpected":
+                    (clone / name).write_text("unexpected\n")
+                    git(clone, "add", name)
+                else:
+                    git(clone, "update-index", "--chmod=+x", name)
+                bad_patch = git(clone, "diff", "--cached", "--binary", "--full-index", "--no-renames")
+                provenance = {key: value for key, value in source_evidence().items() if key not in {"url", "packaging_changes"}}
+                with patch.object(publish, "upstream_tag", return_value=provenance), self.assertRaisesRegex(OverlayPolicyError, f"Unexpected staged.*{name}"):
+                    target = self.temp / ("target-" + mode)
+                    subprocess.run(["git", "clone", "--no-local", "-q", str(self.root), str(target)], check=True)
+                    publish.stage_candidate(target, evidence, bad_patch, self.env)
+        self.assertIsNone(publish.remote_ref(self.root, REF, None))
+
+    def test_changed_base_rejects_candidate_before_apply(self):
+        evidence, candidate_patch = self.make_artifact()
+        evidence["base"] = "c" * 40
+        with self.assertRaisesRegex(OverlayPolicyError, "identity"):
+            self.stage(evidence, candidate_patch)
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
+        self.assertIsNone(publish.remote_ref(self.root, REF, None))
+
+    def test_conflicting_title_from_fork_with_same_branch(self):
+        title = f"[release-bump] Luciole {TAG}"
+        foreign = {"title": title, "head": {"ref": BRANCH, "repo": {"full_name": "fork/luciole-overlay"}}}
+        own = {"title": title, "head": {"ref": BRANCH, "repo": {"full_name": publish.REPOSITORY}}}
+        with patch.object(publish, "gh_api", side_effect=[[[own]], [[own, foreign]]]):
+            exact, conflicts = publish.pull_requests(BRANCH, title)
+        self.assertEqual(exact, [own])
+        self.assertEqual(conflicts, [foreign])
+        with patch.object(publish, "gh_api", side_effect=ValueError("API failed")), self.assertRaisesRegex(ValueError, "API failed"):
+            publish.pull_requests(BRANCH, title)
+
+    def test_legacy_or_other_automation_pr_conflicts(self):
+        for branch in ("automation/luciole-release-" + "a" * 12, "automation/luciole-v5.8.0"):
+            pull = {"title": "Older automation", "head": {"ref": branch, "repo": {"full_name": publish.REPOSITORY}}}
+            with self.subTest(branch=branch), patch.object(publish, "gh_api", side_effect=[[[]], [[pull]]]):
+                exact, conflicts = publish.pull_requests(BRANCH, f"[release-bump] Luciole {TAG}")
+            self.assertEqual(exact, [])
+            self.assertEqual(conflicts, [pull])
+
+    def test_stale_base_and_conflict_do_not_create_branch(self):
+        evidence, candidate_patch = self.make_artifact()
+        tag, tree = self.stage(evidence, candidate_patch)
+        with patch.object(publish, "pull_requests", return_value=([], [{"title": "conflict"}])):
+            with self.assertRaisesRegex(OverlayPolicyError, "conflicts"):
+                publish.publish_candidate(self.root, tag, tree, evidence, None)
+        with self.assertRaisesRegex(OverlayPolicyError, "Remote main differs"):
+            publish.publish_candidate(self.root, tag, tree, {**evidence, "base": "c" * 40}, None)
+        self.assertIsNone(publish.remote_ref(self.root, REF, None))
+
+    def test_closed_pr_does_not_block_creation_or_retry(self):
+        evidence, candidate_patch = self.make_artifact()
+        tag, tree = self.stage(evidence, candidate_patch)
+        title = f"[release-bump] Luciole {TAG}"
+        closed = {"state": "closed", "title": title, "head": {"ref": BRANCH,
+                  "repo": {"full_name": publish.REPOSITORY}}}
+        prs = [closed]
+        real_run = subprocess.run
+        fail_first = True
+
+        def api(endpoint, *fields, paginate=False):
+            self.assertEqual(endpoint, f"repos/{publish.REPOSITORY}/pulls")
+            self.assertTrue(paginate)
+            self.assertIn("state=open", fields)
+            return [[pr for pr in prs if pr["state"] == "open"]]
+
+        def run(command, *args, **kwargs):
+            nonlocal fail_first
+            if command[:3] == ["gh", "pr", "create"]:
+                if fail_first:
+                    fail_first = False
+                    raise subprocess.CalledProcessError(1, command)
+                head = publish.remote_ref(self.root, REF, None)
+                prs.append({"state": "open", "title": title, "draft": True,
+                            "head": {"sha": head, "ref": BRANCH, "repo": {"full_name": publish.REPOSITORY}},
+                            "base": {"ref": "main", "sha": self.base, "repo": {"full_name": publish.REPOSITORY}},
+                            "html_url": "https://github.com/example/repo/pull/2"})
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return real_run(command, *args, **kwargs)
+
+        with patch.object(publish, "gh_api", side_effect=api), \
+             patch.object(publish.subprocess, "run", side_effect=run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                publish.publish_candidate(self.root, tag, tree, evidence, None)
+            head = publish.remote_ref(self.root, REF, None)
+            self.assertIsNotNone(head)
+            git(self.root, "checkout", "--detach", self.base)
+            tag, tree = self.stage(evidence, candidate_patch)
+            self.assertEqual(publish.publish_candidate(self.root, tag, tree, evidence, None), prs[-1]["html_url"])
+            self.assertEqual(publish.publish_candidate(self.root, tag, tree, evidence, None), prs[-1]["html_url"])
+        self.assertEqual(len(prs), 2)
+        self.assertEqual(prs[0]["state"], "closed")
+        self.assertEqual(publish.remote_ref(self.root, REF, None), head)
+
+    def test_conflicting_existing_branch_is_not_overwritten(self):
+        git(self.root, "push", "origin", f"HEAD:{REF}")
+        existing = publish.remote_ref(self.root, REF, None)
+        evidence, candidate_patch = self.make_artifact()
+        tag, tree = self.stage(evidence, candidate_patch)
+        with patch.object(publish, "pull_requests", return_value=([], [])), \
+             self.assertRaisesRegex(OverlayPolicyError, "Existing branch differs"):
+            publish.publish_candidate(self.root, tag, tree, evidence, None)
+        self.assertEqual(publish.remote_ref(self.root, REF, None), existing)
+
+    def test_prepare_publish_and_retry_after_branch_creation(self):
+        evidence, candidate_patch = self.make_artifact()
+        tag, tree = self.stage(evidence, candidate_patch)
+        real_run = subprocess.run
+        prs = []
+        def run(command, *args, **kwargs):
+            if command[:3] == ["gh", "pr", "create"]:
+                raise subprocess.CalledProcessError(1, command)
+            return real_run(command, *args, **kwargs)
+        with patch.object(publish, "pull_requests", return_value=([], [])), patch.object(publish.subprocess, "run", side_effect=run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                publish.publish_candidate(self.root, tag, tree, evidence, None)
+        head = publish.remote_ref(self.root, REF, None)
+        self.assertIsNotNone(head)
+        # A fresh checkout of the same original SHA applies the same patch; no Prepare rerun.
+        git(self.root, "checkout", "--detach", self.base)
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        tag, new_tree = self.stage(evidence, candidate_patch)
+        self.assertEqual(tree, new_tree)
+        def retry(command, *args, **kwargs):
+            if command[:3] == ["gh", "pr", "create"]:
+                self.assertIn("--draft", command)
+                self.assertEqual(command[command.index("--head") + 1], BRANCH)
+                prs.append({"state": "open", "draft": True, "head": {"sha": head},
+                            "base": {"ref": "main", "sha": self.base, "repo": {"full_name": publish.REPOSITORY}},
+                            "html_url": "https://github.com/example/repo/pull/1"})
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return real_run(command, *args, **kwargs)
+        with patch.object(publish, "pull_requests", side_effect=lambda *args: (list(prs), [])), \
+             patch.object(publish.subprocess, "run", side_effect=retry):
+            self.assertEqual(publish.publish_candidate(self.root, tag, tree, evidence, None), prs[0]["html_url"])
+            self.assertEqual(publish.publish_candidate(self.root, tag, tree, evidence, None), prs[0]["html_url"])
+        self.assertEqual(len(prs), 1)
+        self.assertEqual(publish.remote_ref(self.root, REF, None), head)
+        self.assertEqual(publish.remote_ref(self.root, publish.MAIN_REF, None), self.base)
