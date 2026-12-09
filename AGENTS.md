@@ -1,24 +1,20 @@
-# Сопровождение luciole-overlay
+# Repository guidelines
 
-- Оверлей содержит `gui-apps/luciole` для `~amd64`. Рабочие задачи включают
-  сопровождение пакета, его проверок и автоматизации релизов. Выполняйте
-  только изменения, разрешённые текущей задачей.
-- Принятое состояние пакета берите из `origin/main`. Для обновления
-  зафиксируйте полный SHA базы и сверьте исходники с репозиторием Luciole.
-  Правила отбора релизов, закрепления исходников и ротации ebuild описаны
-  в [README](README.md#подготовка-стабильных-релизов). Редакция стандарта v0.3
-  проверяется для этого оверлея. Решение владельца фиксируется в
-  [чек-листе внедрения](docs/adoption-checklist.md).
-- При согласованном обновлении пакета меняйте только необходимые файлы
-  в `gui-apps/luciole/`. Изменения политики, скриптов, workflows, тестов или
-  зависимостей требуют явного разрешения. Не меняйте настройки Git или GPG
-  и не обходите подпись или Git hooks. Согласуйте с владельцем операции
-  с повышенными правами, установку пакетов, сборку, запуск Docker и операции
-  записи на удалённом сервере. Слияние автоматического PR выполняет владелец.
-- Для правок документации просмотрите итоговый diff и выполните
-  `git diff --check` из корня оверлея. Для изменений автоматизации используйте
-  [офлайн-тесты CI](README.md#обновление-релизов-через-github-actions).
-  Для обновления пакета используйте [проверку кандидата](README.md#проверка-подготовленного-релиза).
-  Следуйте [порядку принятия PR](README.md#обновление-релизов-через-github-actions)
-  и [восстановления публикации](README.md#восстановление-публикации).
-  Указывайте проверенную ревизию, результаты и пропущенные проверки.
+`origin/main` is the accepted package state. Read the ebuilds and Manifest for
+versions and source pins. The overlay follows [Gentoo Overlay Standard v0.5](https://github.com/vovanbl411/gentoo-overlay-standard/blob/5a471980b05a351bf57b7b60e6ebf0b2a8aa46c8/STANDARD.md).
+
+Keep the current stable `gui-apps/luciole` release and the previous version.
+The previous version may be a snapshot until ordinary rotation. A release
+update retains the old current ebuild, removes the old fallback, pins the new
+commit, regenerates the Manifest and updates both README version tables.
+Do not change dependencies, USE flags, metadata, automation or policy without
+owner authorization. Do not change Git or GPG configuration or bypass signing
+or hooks. Ask the owner before privileged operations, package installation,
+builds, Docker or remote writes. The owner merges automated PRs.
+
+For automation changes run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest
+discover -s tests -v`. For documentation changes review the diff and run
+`git diff --check`. For package updates follow the validation and owner
+acceptance steps in [automation](docs/AUTOMATION.en.md) and
+[CI and security](docs/CI_AND_SECURITY.en.md). Record the tested revision,
+results and skipped checks.
