@@ -4,6 +4,8 @@
 
 ## Workflows
 
+CI tests the automation and checks the current and fallback ebuilds in the checkout against both README tables. The fallback may be a snapshot.
+
 `release-watcher.yml` runs at 06:43 UTC daily or by manual dispatch. Discover
 uses `gh api` with read permissions. It checks the latest published stable
 release and its tag, compares the release version and SHA with the ebuilds,
