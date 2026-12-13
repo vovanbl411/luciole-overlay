@@ -1,7 +1,7 @@
 # Repository guidelines
 
 `origin/main` is the accepted package state. Read the ebuilds and Manifest for
-versions and source pins. The overlay follows [Gentoo Overlay Standard v0.5](https://github.com/vovanbl411/gentoo-overlay-standard/blob/5a471980b05a351bf57b7b60e6ebf0b2a8aa46c8/STANDARD.md).
+versions and source pins. The overlay follows [Gentoo Overlay Standard v0.6](https://github.com/vovanbl411/gentoo-overlay-standard/blob/6873ecfe3765c95a1d258d8f0f32f8048b2b50b2/STANDARD.md).
 
 Keep the current stable `gui-apps/luciole` release and the previous version.
 The previous version may be a snapshot until ordinary rotation. A release

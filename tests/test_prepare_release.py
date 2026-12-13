@@ -31,7 +31,7 @@ def copy_overlay(root):
         (root / name).write_text("<!-- luciole-versions:start -->\n`gui-apps/luciole-5.6.0`\n"
                                 "`gui-apps/luciole-5.5.0`\n<!-- luciole-versions:end -->\n")
     (root / "scripts").mkdir()
-    git(root, "init", "-q")
+    git(root, "init", "--object-format=sha1", "-q")
     git(root, "add", "-A")
     git(root, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
     return git(root, "rev-parse", "HEAD").decode().strip()
