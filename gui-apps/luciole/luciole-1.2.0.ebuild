@@ -6,7 +6,7 @@ EAPI=8
 PYTHON_COMPAT=( python3_{11..15} )
 inherit meson python-any-r1 xdg
 
-MY_COMMIT="c77b56544f083f783dc72e7fe204a988965cea3e"
+MY_COMMIT="0005e9057087d3924fe3b6f061bb8d81057f8e19"
 
 DESCRIPTION="Native Wayland file manager using the Noctalia UI library"
 HOMEPAGE="https://github.com/noctalia-dev/luciole"
