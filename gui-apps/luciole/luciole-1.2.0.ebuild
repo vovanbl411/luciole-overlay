@@ -76,7 +76,6 @@ BDEPEND="
 		app-text/poppler[utils]
 		dev-util/glib-utils
 		>=media-video/ffmpeg-6.1[libaom,webp,x264]
-		media-video/ffmpegthumbnailer[png]
 		bat? ( sys-apps/bat )
 		sys-apps/dbus
 	)
