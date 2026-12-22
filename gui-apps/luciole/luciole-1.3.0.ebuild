@@ -6,7 +6,7 @@ EAPI=8
 PYTHON_COMPAT=( python3_{11..15} )
 inherit meson python-any-r1 xdg
 
-MY_COMMIT="cee9d89f85be28be2a7439f300edaccf13da9454"
+MY_COMMIT="36ce1a3913c47397f4da41cc68fe0b720d3ade15"
 
 DESCRIPTION="Native Wayland file manager using the Noctalia UI library"
 HOMEPAGE="https://github.com/noctalia-dev/luciole"
@@ -76,7 +76,6 @@ BDEPEND="
 		app-text/poppler[utils]
 		dev-util/glib-utils
 		>=media-video/ffmpeg-6.1[libaom,webp,x264]
-		media-video/ffmpegthumbnailer[png]
 		bat? ( sys-apps/bat )
 		sys-apps/dbus
 	)

@@ -9,8 +9,8 @@ This overlay packages Luciole, a native Wayland file manager, as
 <!-- luciole-versions:start -->
 | Package | Purpose |
 | --- | --- |
-| `gui-apps/luciole-1.2.0` | Current stable release |
-| `gui-apps/luciole-1.1.0` | Previous release for rollback |
+| `gui-apps/luciole-1.3.0` | Current stable release |
+| `gui-apps/luciole-1.2.0` | Previous release for rollback |
 <!-- luciole-versions:end -->
 
 ## Connect and install
